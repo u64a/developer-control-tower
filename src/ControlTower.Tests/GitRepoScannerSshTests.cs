@@ -111,6 +111,27 @@ public class GitRepoScannerSshTests
         }
     }
 
+    // ── Cross-shell and option injection ──────────────────────────────────
+
+    [Theory]
+    [InlineData("devuser@192.168.64.10:D:/repos/$(touch pwned)", "D:/repos")]
+    [InlineData("devuser@192.168.64.10:D:/repos/`id`", "D:/repos")]
+    [InlineData("devuser@192.168.64.10:/srv/repos/x' & calc & '", "/srv/repos")]
+    [InlineData("devuser@192.168.64.10:/srv/repos/a|b", "/srv/repos")]
+    [InlineData("-oProxyCommand=calc:/srv/repos/x", "/srv/repos")]
+    [InlineData("-Fconfig:/srv/repos/x", "/srv/repos")]
+    public void ScanSsh_TargetThatAnotherShellOrSshWouldInterpret_RunsNothing(string target, string storeRoot)
+    {
+        var fake = HealthySshService();
+        var store = storeRoot.StartsWith("/") ? PosixStore(storeRoot) : WindowsStore(storeRoot);
+        var scanner = BuildScanner(fake, store);
+
+        var snapshot = scanner.Scan(target);
+
+        Assert.False(snapshot.IsAvailable);
+        Assert.Empty(fake.Commands);
+    }
+
     // ── Probe failure isolation ───────────────────────────────────────────
 
     [Fact]

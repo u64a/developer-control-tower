@@ -30,8 +30,8 @@
       packages, so retargeting alone would not move them. Central transitive
       pinning is enabled above, so these two entries lift them.
     -->
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
 
     <!-- Test -->
     <PackageVersion Include="coverlet.collector" Version="10.1.1" />

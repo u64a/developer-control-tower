@@ -185,6 +185,16 @@ namespace ControlTower.Infrastructure.Git
                 return snapshot;
             }
 
+            // The quoting style was chosen from the path's shape, not from the
+            // host, so the path must also be inert if the other kind of shell
+            // ends up reading the line.
+            if (!IsInertUnderOtherShell(remotePath, isWindowsRemote))
+            {
+                snapshot.IsAvailable = false;
+                snapshot.StatusMessage = "SSH path contains unsafe characters";
+                return snapshot;
+            }
+
             // git -C <path> is cross-platform and does not require 'cd /d' (Windows-only).
             // Run probes separately so optional metadata failures cannot hide a valid repo.
             var gitC = "git -C " + quotedPath;
@@ -435,7 +445,7 @@ namespace ControlTower.Infrastructure.Git
 
         private string RunSshGit(string host, string remotePath, string gitArguments)
         {
-            if (!IsSafeHost(host) || !IsSafeRemotePath(remotePath))
+            if (!IsSafeHost(host) || !IsSafeRemotePath(remotePath) || !IsInertUnderOtherShell(remotePath, false))
             {
                 return "SSH target is not valid";
             }
@@ -447,8 +457,24 @@ namespace ControlTower.Infrastructure.Git
 
         private static bool IsSafeHost(string host)
         {
+            // A leading '-' would reach ssh.exe as an option, not a host.
             return !string.IsNullOrWhiteSpace(host) &&
-                   Regex.IsMatch(host, @"^[A-Za-z0-9._@-]+$");
+                   Regex.IsMatch(host, @"^[A-Za-z0-9][A-Za-z0-9._@-]*$");
+        }
+
+        /// <summary>
+        /// A path quoted for one shell must not become live if the remote
+        /// turns out to run the other. Double quotes (the cmd form) still let
+        /// a POSIX shell expand <c>$</c> and backticks; single quotes (the
+        /// POSIX form) mean nothing to cmd, which would then act on its own
+        /// operators.
+        /// </summary>
+        private static bool IsInertUnderOtherShell(string remotePath, bool quotedForWindows)
+        {
+            var active = quotedForWindows
+                ? new[] { '$', '`' }
+                : new[] { '&', '|', '<', '>', '^', '%' };
+            return (remotePath ?? string.Empty).IndexOfAny(active) < 0;
         }
 
         private static bool IsSafeRemotePath(string remotePath)

@@ -195,8 +195,8 @@ foreach ($requiredPath in @(
     'Build-ReleasePackages.ps1',
     'library-seed\library.yml',
     '.config\dotnet-tools.json',
-    'licenses\dotnet-runtime-10.0.15\LICENSE.TXT',
-    'licenses\dotnet-runtime-10.0.15\THIRD-PARTY-NOTICES.TXT')) {
+    'licenses\dotnet-runtime-10.0.16\LICENSE.TXT',
+    'licenses\dotnet-runtime-10.0.16\THIRD-PARTY-NOTICES.TXT')) {
     $normalizedRequiredPath = $requiredPath.Replace('\', '/')
     if ($trackedPaths -notcontains $normalizedRequiredPath) {
         throw "Required public file is missing: '$requiredPath'."

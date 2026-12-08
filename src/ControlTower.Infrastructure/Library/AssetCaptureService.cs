@@ -354,21 +354,58 @@ namespace ControlTower.Infrastructure.Library
                 if (entry.Name == "." || entry.Name == "..") continue;
                 if (string.Equals(entry.Name, "asset.yml", StringComparison.OrdinalIgnoreCase)) continue;
 
+                // A link could lead anywhere on the host; only real files and
+                // folders inside the captured tree are copied.
+                if (entry.IsSymbolicLink) continue;
+
                 if (entry.IsDirectory)
                 {
-                    var subLocal = Path.Combine(localRoot, entry.Name);
+                    var subLocal = ResolveCaptureTarget(localRoot, entry.Name);
                     Directory.CreateDirectory(subLocal);
                     count += DownloadTree(sftp, entry.FullName, subLocal);
                 }
                 else if (entry.IsRegularFile)
                 {
-                    var localPath = Path.Combine(localRoot, entry.Name);
+                    var localPath = ResolveCaptureTarget(localRoot, entry.Name);
                     using var fs = File.Create(localPath);
                     sftp.DownloadFile(entry.FullName, fs);
                     count++;
                 }
             }
             return count;
+        }
+
+        /// <summary>
+        /// Maps one remote entry name to a path directly inside
+        /// <paramref name="localRoot"/>. The name comes from the remote host,
+        /// where a backslash, colon or leading <c>..</c> is an ordinary
+        /// filename character but would redirect the write on Windows, so
+        /// anything that is not a plain Windows file name stops the capture.
+        /// </summary>
+        internal static string ResolveCaptureTarget(string localRoot, string remoteName)
+        {
+            var name = remoteName ?? string.Empty;
+            var rootFull = Path.GetFullPath(localRoot)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            var plain = name.Length > 0 &&
+                        name != "." &&
+                        name != ".." &&
+                        name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+                        name[name.Length - 1] != '.' &&
+                        name[name.Length - 1] != ' ';
+            if (plain)
+            {
+                var full = Path.GetFullPath(Path.Combine(rootFull, name));
+                if (string.Equals(Path.GetDirectoryName(full), rootFull, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Path.GetFileName(full), name, StringComparison.Ordinal))
+                {
+                    return full;
+                }
+            }
+
+            throw new InvalidOperationException(
+                "The remote folder contains an entry whose name cannot be stored safely on this machine. Nothing further was copied.");
         }
 
         private static AssetCaptureResult Fail(string message)

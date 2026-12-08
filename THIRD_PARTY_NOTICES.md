@@ -6,24 +6,24 @@ the committed `packages*.lock.json` files.
 
 | Component | Version | Licence | Copyright holder(s) |
 |---|---:|---|---|
-| .NET Runtime and Windows Desktop Runtime | 10.0.15 | MIT and third-party terms | .NET Foundation and Contributors |
-| Microsoft.Extensions.DependencyInjection.Abstractions | 10.0.15 | MIT | .NET Foundation and Contributors |
-| Microsoft.Extensions.Logging.Abstractions | 10.0.15 | MIT | .NET Foundation and Contributors |
+| .NET Runtime and Windows Desktop Runtime | 10.0.16 | MIT and third-party terms | .NET Foundation and Contributors |
+| Microsoft.Extensions.DependencyInjection.Abstractions | 10.0.16 | MIT | .NET Foundation and Contributors |
+| Microsoft.Extensions.Logging.Abstractions | 10.0.16 | MIT | .NET Foundation and Contributors |
 | SSH.NET | 2026.0.1 | MIT | Renci, Oleg Kapeljushnik, Gert Driesen and contributors |
 | BouncyCastle.Cryptography | 2.7.0 | MIT | The Legion of the Bouncy Castle Inc. |
 | Velopack | 1.2.161 | MIT | Caelan Sayler; Velopack Ltd. |
 | YamlDotNet | 18.1.0 | MIT | Antoine Aubry and contributors |
 
-The authoritative .NET Runtime 10.0.15 licence and third-party notices are
+The authoritative .NET Runtime 10.0.16 licence and third-party notices are
 redistributed without modification at:
 
-- `licenses/dotnet-runtime-10.0.15/LICENSE.TXT`
-- `licenses/dotnet-runtime-10.0.15/THIRD-PARTY-NOTICES.TXT`
+- `licenses/dotnet-runtime-10.0.16/LICENSE.TXT`
+- `licenses/dotnet-runtime-10.0.16/THIRD-PARTY-NOTICES.TXT`
 
-They are sourced from the `v10.0.15` tag of
-<https://github.com/dotnet/runtime>. SDK 10.0.404 is pinned in `global.json`;
+They are sourced from the `v10.0.16` tag of
+<https://github.com/dotnet/runtime>. SDK 10.0.405 is pinned in `global.json`;
 that SDK resolves the self-contained .NET and Windows Desktop runtime packs
-to 10.0.15.
+to 10.0.16.
 
 Component licence provenance:
 
@@ -34,7 +34,7 @@ Component licence provenance:
 - YamlDotNet:
   <https://github.com/aaubry/YamlDotNet/blob/v18.1.0/LICENSE.txt>
 - Microsoft.Extensions:
-  <https://github.com/dotnet/runtime/blob/v10.0.15/LICENSE.TXT>
+  <https://github.com/dotnet/runtime/blob/v10.0.16/LICENSE.TXT>
 - Omarchy theme colour palettes (adapted in
   `src/ControlTower.Core/Appearance/ThemeCatalog.cs` from `themes/*/colors.toml`
   at commit `c0b10882e6e9e69eeca5773312ff4b527a25eff7`):

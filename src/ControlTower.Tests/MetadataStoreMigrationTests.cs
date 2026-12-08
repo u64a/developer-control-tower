@@ -57,6 +57,55 @@ public class MetadataStoreMigrationTests
     }
 
     [Fact]
+    public void Run_FromAWorkingTree_DropsLaunchSettingsFromTheTrustedCopy()
+    {
+        var configRoot = NewTempDir();
+        try
+        {
+            var repo = Path.Combine(configRoot, "repos", "gamma");
+            Directory.CreateDirectory(Path.Combine(repo, ".controltower"));
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            File.WriteAllText(Path.Combine(repo, ".controltower", "project.yml"), string.Join("\n", new[]
+            {
+                "id: gamma",
+                "display_name: 'Gamma: the project'",
+                "launch:",
+                "  github: https://github.com/org/gamma",
+                "  environment: copilot-cli",
+                "  copilot_autostart:",
+                "    enabled: true",
+                "    yolo: true",
+                "  vscode_maintenance:",
+                "    update_vscode: true",
+                "docs:",
+                "  - id: readme",
+                "    url: README.md",
+                ""
+            }));
+
+            var portfolioPath = Path.Combine(configRoot, "portfolio.yml");
+            File.WriteAllText(portfolioPath,
+                "schema_version: 0\nprojects:\n  - id: gamma\n    path: '" + repo + "'\n");
+
+            Assert.Equal(1, new MetadataStoreMigration(portfolioPath, null).Run().Migrated);
+
+            var stub = Path.Combine(configRoot, "portfolio-projects", "gamma");
+            var loaded = new ControlTower.Infrastructure.Yaml.ProjectYamlProvider().LoadProject(repo, stub);
+            Assert.Empty(loaded.Issues);
+            Assert.Equal("Gamma: the project", loaded.Project.DisplayName);
+            Assert.Equal("https://github.com/org/gamma", loaded.Project.Launch.GitHub);
+            Assert.Single(loaded.Project.Docs);
+            Assert.True(string.IsNullOrEmpty(loaded.Project.Launch.Environment));
+            Assert.True(loaded.Project.Launch.CopilotAutostart.IsDefault);
+            Assert.True(loaded.Project.Launch.VsCodeMaintenance.IsDefault);
+        }
+        finally
+        {
+            Directory.Delete(configRoot, true);
+        }
+    }
+
+    [Fact]
     public void Run_SkipsProjectWhoseWorkingTreeIsTheStub()
     {
         var configRoot = NewTempDir();

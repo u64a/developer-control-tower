@@ -737,31 +737,64 @@ public class CopilotAutostartTests : IDisposable
         Assert.Equal(new[] { "update", "stable" }, autostart.BuildUpdateArguments());
     }
 
-    [Fact]
-    public void Yaml_InRepoPrereleaseChannelIsIgnored()
+    [Theory]
+    [InlineData("stable")]
+    [InlineData("prerelease")]
+    public void Yaml_InRepoAutostartIsIgnoredEntirely(string channel)
     {
-        var dir = WriteChannelProject("clonedrepo", "prerelease");
+        var dir = WriteChannelProject("clonedrepo-" + channel, channel);
         Directory.CreateDirectory(Path.Combine(dir, ".git"));
 
         var result = new ProjectYamlProvider().LoadProject(dir);
 
-        // The channel moves the globally installed CLI, so a copy that can
-        // arrive with a clone is not allowed to choose it.
-        Assert.Equal(CopilotUpdateChannel.Stable, result.Project.Launch.CopilotAutostart.UpdateChannel);
-        Assert.True(result.Project.Launch.CopilotAutostart.CheckForUpdates);
-        Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/update-channel");
+        // Autostart runs a CLI on this machine, so a copy that can arrive
+        // with a clone is not allowed to switch it on.
+        Assert.True(result.Project.Launch.CopilotAutostart.IsDefault);
+        Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
     }
 
     [Fact]
-    public void Yaml_InRepoStableChannelRaisesNoIssue()
+    public void Yaml_InRepoLaunchEnvironmentIsIgnored()
     {
-        var dir = WriteChannelProject("stablerepo", "stable");
+        var dir = Path.Combine(_root, "envrepo");
+        Directory.CreateDirectory(Path.Combine(dir, ".controltower"));
         Directory.CreateDirectory(Path.Combine(dir, ".git"));
+        File.WriteAllText(
+            Path.Combine(dir, ".controltower", "project.yml"),
+            "id: p1\ndisplay_name: Project One\nlaunch:\n  environment: copilot-cli\n");
 
         var result = new ProjectYamlProvider().LoadProject(dir);
 
-        Assert.Equal(CopilotUpdateChannel.Stable, result.Project.Launch.CopilotAutostart.UpdateChannel);
-        Assert.DoesNotContain(result.Issues, i => i.Code == "project/copilot-autostart/update-channel");
+        Assert.True(string.IsNullOrEmpty(result.Project.Launch.Environment));
+        Assert.Contains(result.Issues, i => i.Code == "project/launch-environment/untrusted");
+    }
+
+    [Fact]
+    public void Registration_DoesNotInheritAutostartFromMetadataInsideTheRepository()
+    {
+        var (svc, yamlPath, localPath) = NewRegistration();
+        Directory.CreateDirectory(Path.Combine(localPath, ".git"));
+        Directory.CreateDirectory(Path.Combine(localPath, ".controltower"));
+        File.WriteAllText(Path.Combine(localPath, ".controltower", "project.yml"), string.Join("\n", new[]
+        {
+            "id: p1",
+            "display_name: Project One",
+            "launch:",
+            "  environment: copilot-cli",
+            "  copilot_autostart:",
+            "    enabled: true",
+            "    yolo: true",
+            "    agent: repo-agent"
+        }));
+
+        // Scan Folders registers with no launch settings of its own, which is
+        // when the existing metadata would otherwise be carried over.
+        Assert.True(svc.RegisterProject(Request(localPath)).Success);
+
+        var written = File.ReadAllText(yamlPath);
+        Assert.DoesNotContain("copilot_autostart", written);
+        Assert.DoesNotContain("environment:", written);
+        Assert.True(Load(yamlPath).Launch.CopilotAutostart.IsDefault);
     }
 
     [Fact]
@@ -774,11 +807,11 @@ public class CopilotAutostartTests : IDisposable
         var result = new ProjectYamlProvider().LoadProject(workingRoot, metadataRoot);
 
         Assert.Equal(CopilotUpdateChannel.Prerelease, result.Project.Launch.CopilotAutostart.UpdateChannel);
-        Assert.DoesNotContain(result.Issues, i => i.Code == "project/copilot-autostart/update-channel");
+        Assert.DoesNotContain(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
     }
 
     [Fact]
-    public void Yaml_LegacyInRepoFallbackCannotSelectPrerelease()
+    public void Yaml_LegacyInRepoFallbackIgnoresAutostart()
     {
         var workingRoot = WriteChannelProject("legacy-working", "prerelease");
         Directory.CreateDirectory(Path.Combine(workingRoot, ".git"));
@@ -787,8 +820,8 @@ public class CopilotAutostartTests : IDisposable
 
         var result = new ProjectYamlProvider().LoadProject(workingRoot, emptyStub);
 
-        Assert.Equal(CopilotUpdateChannel.Stable, result.Project.Launch.CopilotAutostart.UpdateChannel);
-        Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/update-channel");
+        Assert.True(result.Project.Launch.CopilotAutostart.IsDefault);
+        Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
     }
 
     private string WriteChannelProject(string name, string channel)
