@@ -469,6 +469,7 @@ namespace ControlTower.Infrastructure.FileSystem
             if (string.IsNullOrWhiteSpace(rel)) return false;
             if (rel.Contains("..")) return false;
             if (Path.IsPathRooted(rel)) return false;
+            if (ControlTower.Core.Validation.GitMetadataPath.Contains(rel)) return false;
             return true;
         }
 

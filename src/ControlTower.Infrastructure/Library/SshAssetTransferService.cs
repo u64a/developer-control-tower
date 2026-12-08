@@ -764,7 +764,7 @@ namespace ControlTower.Infrastructure.Library
             if (sep <= 1 || sep >= sshPath.Length - 1) return false;
             host = sshPath.Substring(0, sep).Trim();
             remotePath = sshPath.Substring(sep + 1);
-            return Regex.IsMatch(host, @"^[A-Za-z0-9._@-]+$") &&
+            return Regex.IsMatch(host, @"^[A-Za-z0-9][A-Za-z0-9._@-]*$") &&
                    !string.IsNullOrWhiteSpace(remotePath) &&
                    remotePath.IndexOfAny(new[] { '\r', '\n', '"' }) < 0;
         }

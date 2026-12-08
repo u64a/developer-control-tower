@@ -332,7 +332,7 @@ namespace ControlTower.Infrastructure.Update
 
         private static string QuotePowerShell(string value)
         {
-            return "'" + (value ?? string.Empty).Replace("'", "''") + "'";
+            return ControlTower.Infrastructure.Launch.PowerShellQuoting.SingleQuote(value);
         }
 
         private static void TryDeleteFile(string path)

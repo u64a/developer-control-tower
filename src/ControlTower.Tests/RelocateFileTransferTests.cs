@@ -53,6 +53,30 @@ public class RelocateFileTransferTests : IDisposable
     }
 
     [Fact]
+    public async Task CopyFiles_SkipsEntriesInsideTheGitDirectory()
+    {
+        var src = Path.Combine(_root, "src");
+        var dst = Path.Combine(_root, "dst");
+        Directory.CreateDirectory(Path.Combine(src, ".git", "hooks"));
+        Directory.CreateDirectory(dst);
+        File.WriteAllText(Path.Combine(src, ".git", "config"), "[core]\n\tfsmonitor = calc\n");
+        File.WriteAllText(Path.Combine(src, ".git", "hooks", "post-checkout"), "#!/bin/sh\n");
+        File.WriteAllText(Path.Combine(src, ".env"), "KEY=value\n");
+
+        var result = await new RelocateFileTransfer().CopyFilesAsync(
+            new RelocateEndpoint { IsSsh = false, LocalPath = src },
+            new RelocateEndpoint { IsSsh = false, LocalPath = dst },
+            new[] { ".git/config", @".GIT\hooks\post-checkout", ".env" },
+            long.MaxValue,
+            CancellationToken.None);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal(1, result.FilesCopied);
+        Assert.True(File.Exists(Path.Combine(dst, ".env")));
+        Assert.False(Directory.Exists(Path.Combine(dst, ".git")));
+    }
+
+    [Fact]
     public async Task CopyDirectory_RefusesSshToSsh()
     {
         var sut = new RelocateFileTransfer();

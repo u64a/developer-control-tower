@@ -561,7 +561,7 @@ namespace ControlTower.Infrastructure.Launch
         /// <summary>PowerShell single-quoted literal: no expansion; embedded quotes doubled.</summary>
         private static string PsQuote(string value)
         {
-            return "'" + (value ?? string.Empty).Replace("'", "''") + "'";
+            return PowerShellQuoting.SingleQuote(value);
         }
 
         /// <summary>
@@ -998,8 +998,9 @@ namespace ControlTower.Infrastructure.Launch
 
         private static bool IsSafeHost(string host)
         {
+            // A leading '-' would reach ssh.exe as an option, not a host.
             return !string.IsNullOrWhiteSpace(host) &&
-                   Regex.IsMatch(host, @"^[A-Za-z0-9._@-]+$");
+                   Regex.IsMatch(host, @"^[A-Za-z0-9][A-Za-z0-9._@-]*$");
         }
 
         /// <summary>

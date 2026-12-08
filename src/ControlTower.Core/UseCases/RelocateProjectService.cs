@@ -1219,6 +1219,10 @@ namespace ControlTower.Core.UseCases
                                && !path.StartsWith(
                                    ".controltower\\",
                                    StringComparison.OrdinalIgnoreCase))
+                // The list is reported by the source, which for SSH is another
+                // machine. Git never lists its own directory as ignored, so an
+                // entry there is not a file to copy.
+                .Where(path => !Validation.GitMetadataPath.Contains(path))
                 .ToList();
         }
 

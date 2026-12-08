@@ -157,10 +157,35 @@ namespace ControlTower.Infrastructure.Yaml
                     var environmentId = LaunchEnvironmentCatalog.Normalize(dto.Launch.Environment);
                     if (LaunchEnvironmentCatalog.IsValidId(environmentId))
                     {
-                        project.Launch.Environment = environmentId;
+                        if (metadataIsInRepo)
+                        {
+                            // Which command opens a project is the user's
+                            // choice, so a copy that can arrive with a clone
+                            // does not get to make it.
+                            result.Issues.Add(new ValidationIssue(
+                                IssueSeverity.Warning,
+                                "project/launch-environment/untrusted",
+                                "launch.environment was ignored because it comes from the repository; choose the launch environment in the app instead."));
+                        }
+                        else
+                        {
+                            project.Launch.Environment = environmentId;
+                        }
                     }
 
-                    if (dto.Launch.CopilotAutostart != null)
+                    if (dto.Launch.CopilotAutostart != null && metadataIsInRepo)
+                    {
+                        // Autostart runs a CLI on this machine, optionally with
+                        // confirmation prompts disabled and a named agent. A
+                        // project.yml that ships inside the repository can
+                        // arrive from a clone, so none of it is honoured;
+                        // turning autostart on stays an explicit user action.
+                        result.Issues.Add(new ValidationIssue(
+                            IssueSeverity.Warning,
+                            "project/copilot-autostart/untrusted",
+                            "launch.copilot_autostart was ignored because it comes from the repository; configure Copilot autostart in the app instead."));
+                    }
+                    else if (dto.Launch.CopilotAutostart != null)
                     {
                         var autostart = dto.Launch.CopilotAutostart;
 
@@ -188,18 +213,6 @@ namespace ControlTower.Infrastructure.Yaml
                         }
 
                         var updateChannel = CopilotAutostart.ParseUpdateChannel(autostart.UpdateChannel);
-                        if (updateChannel != CopilotUpdateChannel.Stable && metadataIsInRepo)
-                        {
-                            // A project.yml that ships inside the repository can
-                            // arrive from a clone, so it is not allowed to move
-                            // the globally installed CLI off the stable channel.
-                            // Switching channels stays an explicit user action.
-                            result.Issues.Add(new ValidationIssue(
-                                IssueSeverity.Warning,
-                                "project/copilot-autostart/update-channel",
-                                "launch.copilot_autostart.update_channel was ignored because it comes from the repository; the stable channel was used instead."));
-                            updateChannel = CopilotUpdateChannel.Stable;
-                        }
 
                         project.Launch.CopilotAutostart = new CopilotAutostart
                         {
