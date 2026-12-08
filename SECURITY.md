@@ -36,3 +36,18 @@ impact, and coordinate disclosure and a fix where appropriate.
 Preview installers are currently unsigned. Windows SmartScreen or Defender may
 therefore show a reputation warning. Verify downloads against the published
 SHA-256 files and GitHub attestations.
+
+## Known limitations
+
+Installs built from source with `Install-DeveloperControlTower.ps1` go to
+`%ProgramFiles%` by default, so both that script and the in-app update for
+such an install run elevated. The elevated step installs what was built from
+the source clone and, for an update, runs a script written to the user's
+temporary folder. Both are writable by the user's own account, so a process
+already running as that user could alter what is built or run before the UAC
+prompt is accepted. This cannot be used to gain access to a machine, only to
+move from that user to administrator, and it needs the user to start the
+install or update.
+
+Packaged releases install per user, never elevate, and are not affected. To
+avoid elevation with a source install, pass a user-writable `-InstallDir`.
