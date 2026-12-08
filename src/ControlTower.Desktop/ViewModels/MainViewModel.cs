@@ -691,7 +691,8 @@ namespace ControlTower.Desktop.ViewModels
             "CopilotSessionModeIndex", "CopilotSessionNameVisible", "CopilotSessionName",
             "CopilotAgentModeIndex", "CopilotAgentNameVisible", "CopilotAgentName",
             "CopilotYolo", "CopilotCommandPreview", "CopilotHasError", "CopilotHint",
-            "CopilotCheckUpdates", "CopilotUpdateChannelIndex", "CopilotUpdateChannelVisible",
+            "CopilotCheckUpdates", "CopilotUpdateCheckVisible",
+            "CopilotUpdateChannelIndex", "CopilotUpdateChannelVisible",
             "CopilotIntegratedTerminal", "CopilotIntegratedTerminalVisible",
             "CopilotSectionVisible"
         };
@@ -926,10 +927,23 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
+        /// <summary>
+        /// Hidden for a Copilot-compatible wrapper: it only promises to accept
+        /// session options, so the <c>update</c> subcommand is never sent to it.
+        /// </summary>
+        public bool CopilotUpdateCheckVisible
+        {
+            get
+            {
+                var launch = SelectedLaunch;
+                return launch == null || launch.Environment.SupportsCopilotUpdateCheck;
+            }
+        }
+
         /// <summary>The channel dropdown only matters once the update check is on.</summary>
         public bool CopilotUpdateChannelVisible
         {
-            get { return CopilotOptionsEnabled && CopilotCheckUpdates; }
+            get { return CopilotOptionsEnabled && CopilotCheckUpdates && CopilotUpdateCheckVisible; }
         }
 
         /// <summary>0 = stable, 1 = prerelease.</summary>
@@ -988,7 +1002,25 @@ namespace ControlTower.Desktop.ViewModels
                 }
 
                 string error;
-                return autostart.TryBuildArguments(out _, out error) ? autostart.Describe("copilot") : error;
+                if (!autostart.TryBuildArguments(out _, out error))
+                {
+                    return error;
+                }
+
+                // A wrapper's own command and arguments are what actually run;
+                // every other route starts Copilot CLI itself.
+                var launch = SelectedLaunch;
+                if (launch == null || !launch.Environment.CopilotCompatible)
+                {
+                    return autostart.Describe("copilot");
+                }
+
+                var environment = launch.Environment;
+                var command = Path.GetFileNameWithoutExtension(environment.Command.Trim().Trim('"'));
+                var prefix = string.IsNullOrWhiteSpace(environment.Arguments)
+                    ? command
+                    : command + " " + environment.Arguments.Trim();
+                return autostart.Describe(prefix, environment.SupportsCopilotUpdateCheck);
             }
         }
 

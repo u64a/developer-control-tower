@@ -259,6 +259,83 @@ public class LaunchEnvironmentTests : IDisposable
         Assert.Equal("claude-code", new ToolSettingsProvider().Load(settingsFile).LaunchEnvironments.DefaultId);
     }
 
+    [Fact]
+    public void SettingsWriter_ReplacesEnvironments_AndRoundTripsCopilotCompatible()
+    {
+        var settingsFile = Path.Combine(_root, "settings.yml");
+        File.WriteAllText(settingsFile, @"launch:
+  default_environment: old-tool
+  environments:
+    claude-code:
+      args: --continue
+    old-tool:
+      command: oldtool
+");
+        var entries = SettingsWriter.ReadLaunchEnvironments(settingsFile);
+        Assert.Equal(new[] { "claude-code", "old-tool" }, entries.Keys.ToArray());
+
+        entries.Remove("old-tool");
+        entries["wrapper"] = new LaunchEnvironmentOverride
+        {
+            Name = "It's a wrapper",
+            Type = "terminal",
+            Command = "launcher",
+            Args = "copilot",
+            CopilotCompatible = "true"
+        };
+        new SettingsWriter().Write(
+            settingsFile, Array.Empty<RepoStore>(), null, null, "wrapper", launchEnvironments: entries);
+        var reloaded = new ToolSettingsProvider().Load(settingsFile);
+
+        Assert.Equal("wrapper", reloaded.LaunchEnvironments.DefaultId);
+        Assert.Null(reloaded.LaunchEnvironments.Find("old-tool"));
+        Assert.Equal("--continue", reloaded.LaunchEnvironments.Find("claude-code")!.Arguments);
+        var wrapper = reloaded.LaunchEnvironments.Find("wrapper")!;
+        Assert.Equal("It's a wrapper", wrapper.DisplayName);
+        Assert.Equal("copilot", wrapper.Arguments);
+        Assert.True(wrapper.IsCopilotCli);
+        Assert.False(wrapper.SupportsCopilotUpdateCheck);
+        Assert.DoesNotContain(reloaded.Issues, i => i.Code.StartsWith("settings/launch/", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BuildLaunchCatalog_CopilotCompatible_IgnoredOnBuiltInsAndWarnsWhenNotBoolean()
+    {
+        var settings = SettingsWith(null,
+            ("claude-code", new LaunchEnvironmentOverride { CopilotCompatible = "true" }),
+            ("wrapper", new LaunchEnvironmentOverride { Command = "launcher", CopilotCompatible = "yes please" }));
+
+        var catalog = ToolSettingsProvider.BuildLaunchCatalog(settings);
+
+        Assert.False(catalog.Find("claude-code")!.IsCopilotCli);
+        Assert.False(catalog.Find("wrapper")!.IsCopilotCli);
+        Assert.Equal("settings/launch/invalid-copilot-compatible", Assert.Single(settings.Issues).Code);
+    }
+
+    [Theory]
+    [InlineData("My Wrapper (v2)!", "my-wrapper-v2")]
+    [InlineData("???", "custom")]
+    [InlineData("Claude Code", "claude-code-2")]
+    [InlineData("An extremely long launch environment name that keeps going", "an-extremely-long-launch-environment-nam")]
+    public void CreateId_DerivesValidUnusedIds(string name, string expected)
+    {
+        var id = LaunchEnvironmentRules.CreateId(name, candidate => candidate == "claude-code");
+
+        Assert.Equal(expected, id);
+        Assert.True(LaunchEnvironmentCatalog.IsValidId(id));
+    }
+
+    [Fact]
+    public void CreateId_KeepsSuffixedIdsWithinTheLengthLimit()
+    {
+        var name = new string('a', 60);
+        var taken = new HashSet<string> { new string('a', 40) };
+
+        var id = LaunchEnvironmentRules.CreateId(name, taken.Contains);
+
+        Assert.Equal(new string('a', 38) + "-2", id);
+    }
+
     // ----------------------------------------------------- project.yml / reg
 
     private static string ProjectYaml(string environmentLine) => @"kind: developer-control-tower/project

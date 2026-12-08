@@ -34,6 +34,8 @@ archive:
 # How projects open. Built-ins: vscode (default), copilot-cli, claude-code.
 # Override per project with the row's right-click "Launch environment" menu
 # (stored as launch.environment in the project's project.yml).
+# Custom environments can be added, edited and removed in Settings; they are
+# written here.
 launch:
   default_environment: vscode
   # environments:
@@ -46,3 +48,8 @@ launch:
   #     args: --dark-mode
   #     remote_command: aider   # run on the host for SSH-only projects
   #     icon: C:\Tools\aider.ico  # optional; otherwise read from the installed executable
+  #   copilot-wrapper:
+  #     name: Copilot via launcher
+  #     command: launcher
+  #     args: copilot
+  #     copilot_compatible: true  # terminal only: add each project's Copilot session options

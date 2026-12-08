@@ -274,7 +274,7 @@ namespace ControlTower.Core.Models
         }
 
         /// <summary>Human-readable preview of the command, for tooltips and status messages.</summary>
-        public string Describe(string command)
+        public string Describe(string command, bool includeUpdateStep = true)
         {
             var name = string.IsNullOrWhiteSpace(command) ? "copilot" : command.Trim();
             if (!Enabled)
@@ -288,7 +288,7 @@ namespace ControlTower.Core.Models
             }
 
             var parts = new List<string>();
-            if (plan.HasUpdateStep)
+            if (includeUpdateStep && plan.HasUpdateStep)
             {
                 parts.Add(name + " " + string.Join(" ", plan.UpdateArguments));
             }

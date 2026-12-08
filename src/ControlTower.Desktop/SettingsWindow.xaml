@@ -296,11 +296,32 @@
                                   SelectedValuePath="Id"
                                   AutomationProperties.Name="Default launch environment" />
                     </Grid>
-                    <TextBlock Text="The default for every project. Override it per project from the row's right-click menu (Launch environment). Terminal environments run in PowerShell inside Windows Terminal; add your own under launch.environments in settings.yml."
+                    <TextBlock Text="The default for every project. Override it per project from the row's right-click menu (Launch environment). Terminal environments run in PowerShell inside Windows Terminal."
                                Foreground="{DynamicResource SecondaryTextBrush}"
                                FontSize="12"
                                TextWrapping="Wrap"
                                Margin="0,2,0,0" />
+
+                    <TextBlock Text="Custom environments"
+                               Style="{StaticResource CaptionTextStyle}"
+                               Margin="0,12,0,4" />
+                    <ListBox x:Name="CustomEnvironmentListBox"
+                             Height="84"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             DisplayMemberPath="DisplayLabel"
+                             AutomationProperties.Name="Custom launch environments"
+                             SelectionChanged="CustomEnvironmentSelectionChanged"
+                             MouseDoubleClick="EditCustomEnvironmentClick" />
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Content="Add..." Click="AddCustomEnvironmentClick" />
+                        <Button x:Name="EditCustomEnvironmentButton" Content="Edit..." IsEnabled="False" Click="EditCustomEnvironmentClick" />
+                        <Button x:Name="RemoveCustomEnvironmentButton" Style="{StaticResource DestructiveButtonStyle}" Content="Remove" IsEnabled="False" Click="RemoveCustomEnvironmentClick" />
+                    </StackPanel>
+                    <TextBlock Text="Your own commands, such as another agent's CLI or a launcher that wraps Copilot CLI. They are stored in your settings file and appear alongside the built-in environments once you save."
+                               Foreground="{DynamicResource SecondaryTextBrush}"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Margin="0,4,0,0" />
 
                     <!-- Archive storage -->
                     <TextBlock Text="ARCHIVE SAFETY NET"

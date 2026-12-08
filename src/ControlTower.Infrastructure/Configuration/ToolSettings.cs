@@ -120,5 +120,13 @@ namespace ControlTower.Infrastructure.Configuration
         public string RemoteCommand { get; set; }
 
         public string Icon { get; set; }
+
+        /// <summary><c>true</c>/<c>false</c> as written in the file; see <see cref="LaunchEnvironment.CopilotCompatible"/>.</summary>
+        public string CopilotCompatible { get; set; }
+
+        public LaunchEnvironmentOverride Clone()
+        {
+            return (LaunchEnvironmentOverride)MemberwiseClone();
+        }
     }
 }

@@ -590,6 +590,7 @@
                                       Margin="0,0,0,6" />
 
                             <CheckBox IsChecked="{Binding CopilotCheckUpdates, Mode=TwoWay}"
+                                      Visibility="{Binding CopilotUpdateCheckVisible, Converter={StaticResource BoolToVis}}"
                                       Content="Check for Copilot updates before launching"
                                       AutomationProperties.Name="Check for Copilot updates before launching"
                                       ToolTip="Runs 'copilot update' first, so a pending update is downloaded before the session starts instead of prompting you once you are in it."

@@ -46,11 +46,35 @@ also choose a terminal agent:
 | VS Code            | The folder locally, or through Remote SSH for SSH projects.  |
 | GitHub Copilot CLI | `copilot` in PowerShell inside Windows Terminal.             |
 | Claude Code        | `claude` in PowerShell inside Windows Terminal.              |
-| Custom             | Any command you define under `launch.environments` in `settings.yml`. |
+| Custom             | Any command you add under **Settings → Launch environment**. |
 
 Set the default under **Settings → Launch environment**. To override it for
 one project, right-click that project's row and choose **Launch environment**.
 Each row's launch button shows the icon of the tool that will open.
+
+### Custom launch environments
+
+**Settings → Launch environment → Add...** defines your own environment: a
+name, whether it opens as a terminal command or a VS Code-compatible editor,
+the command, and optional arguments. Custom environments are stored under
+`launch.environments` in your `settings.yml`, so they stay in your own
+configuration and are never written to a project. Editing one keeps its id,
+which is what projects refer to; removing one sends its projects back to the
+default.
+
+Tick **This command starts GitHub Copilot CLI** for a terminal launcher that
+wraps Copilot CLI. The project's [Copilot session options](#copilot-cli-autostart)
+are then added after the environment's own arguments, exactly as they are for
+the built-in environment:
+
+```
+launcher copilot --yolo --continue
+```
+
+The Copilot update check is not offered for such an environment. It only
+declares that it accepts Copilot's session options, so the `update` subcommand
+is never sent to it. The same setting in `settings.yml` is
+`copilot_compatible: true`.
 
 For a local project using the built-in VS Code environment, two optional
 per-project checkboxes appear above the Copilot option. They can update the
@@ -210,6 +234,9 @@ Where the session appears depends on the launch environment:
 
 - **GitHub Copilot CLI** — the flags are added to the session that already
   opens, so nothing extra is launched.
+- **A custom terminal marked as starting Copilot CLI** — the session flags are
+  added after its own arguments. The update options are hidden, because the
+  `update` subcommand is never sent to a wrapper.
 - **VS Code (or any editor environment)** — VS Code has no command line that
   opens its integrated terminal and runs a command, so Copilot CLI opens in a
   terminal beside the editor, in the same folder. If the editor opens but
