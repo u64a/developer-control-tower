@@ -243,7 +243,9 @@ namespace ControlTower.Infrastructure.Launch
                 return false;
             }
 
-            plan = built;
+            plan = environment.SupportsCopilotUpdateCheck
+                ? built
+                : new CopilotLaunchPlan(null, built.SessionArguments);
             return true;
         }
 

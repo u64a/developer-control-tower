@@ -39,6 +39,18 @@ namespace ControlTower.Desktop
         private bool _isSshSelected;
         private bool _loadingAppearance;
         private readonly LaunchEnvironmentCatalog _launchEnvironments;
+        private readonly Dictionary<string, LaunchEnvironmentOverride> _builtInEnvironmentEntries =
+            new Dictionary<string, LaunchEnvironmentOverride>(StringComparer.Ordinal);
+        private readonly HashSet<string> _initialCustomEnvironmentIds = new HashSet<string>(StringComparer.Ordinal);
+        private readonly ObservableCollection<CustomEnvironmentEntry> _customEnvironments = new();
+        private bool _customEnvironmentsChanged;
+
+        /// <summary>
+        /// The complete <c>launch.environments</c> section to write, or
+        /// <c>null</c> when no custom environment was added, edited or removed
+        /// (the settings writer then keeps the file's entries).
+        /// </summary>
+        public IReadOnlyDictionary<string, LaunchEnvironmentOverride> ResultLaunchEnvironments { get; private set; }
 
         /// <summary>
         /// Newly chosen global default launch environment, or <c>null</c>
@@ -66,13 +78,15 @@ namespace ControlTower.Desktop
             string legacyInstallRoot = null,
             LaunchEnvironmentCatalog launchEnvironments = null,
             string archiveStorageRoot = null,
-            string effectiveArchiveStorageRoot = null)
+            string effectiveArchiveStorageRoot = null,
+            IReadOnlyDictionary<string, LaunchEnvironmentOverride> launchEnvironmentEntries = null)
         {
             InitializeComponent();
 
             _launchEnvironments = launchEnvironments ?? LaunchEnvironmentCatalog.CreateDefault();
-            DefaultLaunchEnvironmentCombo.ItemsSource = _launchEnvironments.Environments;
-            DefaultLaunchEnvironmentCombo.SelectedValue = _launchEnvironments.DefaultId;
+            LoadLaunchEnvironmentEntries(launchEnvironmentEntries);
+            CustomEnvironmentListBox.ItemsSource = _customEnvironments;
+            RefreshDefaultLaunchChoices(_launchEnvironments.DefaultId);
 
             _credentialStore = credentialStore;
             _sshService = sshService;
@@ -730,6 +744,7 @@ namespace ControlTower.Desktop
             ResultLibraryPath = (LibraryPathTextBox.Text ?? string.Empty).Trim();
             ResultUpdateOptions = CaptureUpdateOptions();
             ResultDefaultLaunchEnvironment = CaptureDefaultLaunchEnvironment();
+            ResultLaunchEnvironments = CaptureLaunchEnvironments();
             if (!TryCaptureArchiveStorageRoot())
             {
                 return;
@@ -737,6 +752,200 @@ namespace ControlTower.Desktop
             Saved = true;
             DialogResult = true;
             Close();
+        }
+
+        // ------------------------------------------- custom launch environments
+
+        /// <summary>
+        /// Splits the settings file's entries into overrides of built-ins,
+        /// which pass through untouched, and custom environments, which the
+        /// list below lets the user manage.
+        /// </summary>
+        private void LoadLaunchEnvironmentEntries(IReadOnlyDictionary<string, LaunchEnvironmentOverride> entries)
+        {
+            foreach (var kvp in entries ?? new Dictionary<string, LaunchEnvironmentOverride>())
+            {
+                var id = LaunchEnvironmentCatalog.Normalize(kvp.Key);
+                if (id.Length == 0)
+                {
+                    continue;
+                }
+
+                var spec = kvp.Value == null ? new LaunchEnvironmentOverride() : kvp.Value.Clone();
+                if (IsBuiltInEnvironmentId(id))
+                {
+                    _builtInEnvironmentEntries[id] = spec;
+                }
+                else
+                {
+                    _customEnvironments.Add(new CustomEnvironmentEntry(id, spec));
+                    _initialCustomEnvironmentIds.Add(id);
+                }
+            }
+        }
+
+        private static bool IsBuiltInEnvironmentId(string id)
+        {
+            return id == LaunchEnvironmentCatalog.VsCodeId ||
+                   id == LaunchEnvironmentCatalog.CopilotCliId ||
+                   id == LaunchEnvironmentCatalog.ClaudeCodeId;
+        }
+
+        /// <summary>
+        /// Rebuilds the default-environment choices so an added, renamed or
+        /// removed custom environment shows up before the dialog is saved.
+        /// </summary>
+        private void RefreshDefaultLaunchChoices(string selectedId)
+        {
+            var choices = _launchEnvironments.Environments
+                .Where(environment => !_initialCustomEnvironmentIds.Contains(environment.Id))
+                .Select(environment => new LaunchChoice(environment.Id, environment.DisplayName))
+                .ToList();
+            choices.AddRange(_customEnvironments
+                .Where(entry => choices.All(choice => choice.Id != entry.Id))
+                .Select(entry => new LaunchChoice(entry.Id, entry.Name)));
+
+            DefaultLaunchEnvironmentCombo.ItemsSource = choices;
+            DefaultLaunchEnvironmentCombo.SelectedValue = choices.Any(choice => choice.Id == selectedId)
+                ? selectedId
+                : LaunchEnvironmentCatalog.VsCodeId;
+        }
+
+        private void CustomEnvironmentSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            var hasSelection = CustomEnvironmentListBox.SelectedItem is CustomEnvironmentEntry;
+            EditCustomEnvironmentButton.IsEnabled = hasSelection;
+            RemoveCustomEnvironmentButton.IsEnabled = hasSelection;
+        }
+
+        private void AddCustomEnvironmentClick(object sender, RoutedEventArgs e)
+        {
+            var dialog = new LaunchEnvironmentDialog { Owner = this };
+            if (dialog.ShowDialog() != true || dialog.Result == null)
+            {
+                return;
+            }
+
+            // Ids stay unique against everything a project could already name,
+            // including environments defined in the machine-local settings.
+            var id = LaunchEnvironmentRules.CreateId(
+                dialog.Result.Name,
+                candidate => IsBuiltInEnvironmentId(candidate) ||
+                             _launchEnvironments.Find(candidate) != null ||
+                             _customEnvironments.Any(entry => entry.Id == candidate));
+            if (id.Length == 0)
+            {
+                MessageBox.Show(this, "That name could not be turned into an environment id. Try a shorter name.",
+                    "Launch environment", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var added = new CustomEnvironmentEntry(id, dialog.Result);
+            _customEnvironments.Add(added);
+            _customEnvironmentsChanged = true;
+            CustomEnvironmentListBox.SelectedItem = added;
+            RefreshDefaultLaunchChoices(DefaultLaunchEnvironmentCombo.SelectedValue as string);
+        }
+
+        private void EditCustomEnvironmentClick(object sender, RoutedEventArgs e)
+        {
+            if (CustomEnvironmentListBox.SelectedItem is not CustomEnvironmentEntry selected)
+            {
+                return;
+            }
+
+            var dialog = new LaunchEnvironmentDialog(selected.Spec) { Owner = this };
+            if (dialog.ShowDialog() != true || dialog.Result == null)
+            {
+                return;
+            }
+
+            // The id is what projects store, so an edit keeps it.
+            var index = _customEnvironments.IndexOf(selected);
+            var updated = new CustomEnvironmentEntry(selected.Id, dialog.Result);
+            _customEnvironments[index] = updated;
+            _customEnvironmentsChanged = true;
+            CustomEnvironmentListBox.SelectedItem = updated;
+            RefreshDefaultLaunchChoices(DefaultLaunchEnvironmentCombo.SelectedValue as string);
+        }
+
+        private void RemoveCustomEnvironmentClick(object sender, RoutedEventArgs e)
+        {
+            if (CustomEnvironmentListBox.SelectedItem is not CustomEnvironmentEntry selected)
+            {
+                return;
+            }
+
+            var result = MessageBox.Show(
+                this,
+                "Remove launch environment '" + selected.Name + "' from settings?\n\n" +
+                "Projects set to open in it will use the default environment instead. " +
+                "Nothing is uninstalled and no project files change.",
+                "Remove launch environment",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (result != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            _customEnvironments.Remove(selected);
+            _customEnvironmentsChanged = true;
+            RefreshDefaultLaunchChoices(DefaultLaunchEnvironmentCombo.SelectedValue as string);
+        }
+
+        private IReadOnlyDictionary<string, LaunchEnvironmentOverride> CaptureLaunchEnvironments()
+        {
+            if (!_customEnvironmentsChanged)
+            {
+                return null;
+            }
+
+            var entries = new Dictionary<string, LaunchEnvironmentOverride>(_builtInEnvironmentEntries, StringComparer.Ordinal);
+            foreach (var entry in _customEnvironments)
+            {
+                entries[entry.Id] = entry.Spec;
+            }
+
+            return entries;
+        }
+
+        private sealed class LaunchChoice
+        {
+            public LaunchChoice(string id, string displayName)
+            {
+                Id = id;
+                DisplayName = displayName;
+            }
+
+            public string Id { get; }
+
+            public string DisplayName { get; }
+        }
+
+        private sealed class CustomEnvironmentEntry
+        {
+            public CustomEnvironmentEntry(string id, LaunchEnvironmentOverride spec)
+            {
+                Id = id;
+                Spec = spec ?? new LaunchEnvironmentOverride();
+            }
+
+            public string Id { get; }
+
+            public LaunchEnvironmentOverride Spec { get; }
+
+            public string Name => string.IsNullOrWhiteSpace(Spec.Name) ? Id : Spec.Name.Trim();
+
+            public string DisplayLabel
+            {
+                get
+                {
+                    var commandLine = ((Spec.Command ?? string.Empty).Trim() + " " + (Spec.Args ?? string.Empty).Trim()).Trim();
+                    return commandLine.Length == 0 ? Name : Name + "  -  " + commandLine;
+                }
+            }
         }
 
         private string CaptureDefaultLaunchEnvironment()
@@ -895,6 +1104,7 @@ namespace ControlTower.Desktop
                     ResultLibraryPath = (LibraryPathTextBox.Text ?? string.Empty).Trim();
                     ResultUpdateOptions = options;
                     ResultDefaultLaunchEnvironment = CaptureDefaultLaunchEnvironment();
+                    ResultLaunchEnvironments = CaptureLaunchEnvironments();
                     if (!TryCaptureArchiveStorageRoot())
                     {
                         return;

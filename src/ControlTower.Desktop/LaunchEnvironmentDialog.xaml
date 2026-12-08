@@ -1,0 +1,115 @@
+<Window x:Class="ControlTower.Desktop.LaunchEnvironmentDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:ControlTower.Desktop.Controls"
+        Title="Launch environment"
+        Icon="Assets/app-icon.png"
+        Width="520"
+        MinWidth="460"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Style="{StaticResource BaseWindowStyle}"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryTextBrush}">
+    <DockPanel>
+        <controls:WindowTitleBar DockPanel.Dock="Top" />
+        <Border DockPanel.Dock="Top" Height="3" Background="{DynamicResource BrandStripBrush}" />
+        <StackPanel Margin="18">
+            <TextBlock x:Name="HeadingText" Text="Add launch environment" Style="{StaticResource SubtitleTextStyle}" />
+            <TextBlock Text="A command Developer Control Tower can open projects with. Saved to your settings file, never to a project."
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Margin="0,4,0,12" />
+
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Name" VerticalAlignment="Center" Margin="0,0,12,8" />
+                <TextBox Grid.Row="0" Grid.Column="1" x:Name="NameTextBox" Margin="0,0,0,8"
+                         AutomationProperties.Name="Launch environment name" />
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Opens as" VerticalAlignment="Center" Margin="0,0,12,8" />
+                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="TypeCombo" Margin="0,0,0,8"
+                          SelectionChanged="TypeChanged"
+                          AutomationProperties.Name="Launch environment type">
+                    <ComboBoxItem Content="Terminal command (PowerShell in Windows Terminal)" />
+                    <ComboBoxItem Content="Editor (VS Code-compatible)" />
+                </ComboBox>
+
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Command" VerticalAlignment="Center" Margin="0,0,12,8" />
+                <Grid Grid.Row="2" Grid.Column="1" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox Grid.Column="0" x:Name="CommandTextBox"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             AutomationProperties.Name="Command" />
+                    <Button Grid.Column="1" Content="Browse..." Margin="8,0,0,0" Click="BrowseCommandClick" />
+                </Grid>
+
+                <TextBlock Grid.Row="3" Grid.Column="0" Text="Arguments" VerticalAlignment="Center" Margin="0,0,12,8" />
+                <TextBox Grid.Row="3" Grid.Column="1" x:Name="ArgumentsTextBox" Margin="0,0,0,8"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         AutomationProperties.Name="Arguments" />
+            </Grid>
+
+            <TextBlock Text="Command is a name on your PATH or a full path. Arguments are optional and are added after it on every launch."
+                       Foreground="{DynamicResource SecondaryTextBrush}"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,10" />
+
+            <StackPanel x:Name="TerminalOptionsPanel">
+                <CheckBox x:Name="CopilotCompatibleCheckBox"
+                          Content="This command starts GitHub Copilot CLI"
+                          AutomationProperties.Name="This command starts GitHub Copilot CLI"
+                          Margin="0,0,0,2" />
+                <TextBlock Text="Turn on for a launcher that wraps Copilot CLI. Each project's Copilot session options (resume, continue, session name, agent, --yolo) are then added after the arguments. The Copilot update check is not offered, because the update subcommand is never sent to a wrapper."
+                           Foreground="{DynamicResource SecondaryTextBrush}"
+                           FontSize="12"
+                           TextWrapping="Wrap"
+                           Margin="22,0,0,10" />
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="Remote command" VerticalAlignment="Center" Margin="0,0,12,0" />
+                    <TextBox Grid.Column="1" x:Name="RemoteCommandTextBox"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             AutomationProperties.Name="Remote command" />
+                </Grid>
+                <TextBlock Text="Optional. Run on the host instead, for projects that only exist over SSH."
+                           Foreground="{DynamicResource SecondaryTextBrush}"
+                           FontSize="12"
+                           TextWrapping="Wrap"
+                           Margin="0,4,0,0" />
+            </StackPanel>
+
+            <TextBlock x:Name="ErrorText"
+                       Foreground="{DynamicResource WarningBrush}"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Visibility="Collapsed"
+                       Margin="0,12,0,0" />
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                <Button Content="Cancel" Width="90" IsCancel="True" Click="CancelClick" />
+                <Button x:Name="OkButton" Style="{StaticResource PrimaryButtonStyle}" Width="100" IsDefault="True" Click="OkClick" Content="Add" />
+            </StackPanel>
+        </StackPanel>
+    </DockPanel>
+</Window>

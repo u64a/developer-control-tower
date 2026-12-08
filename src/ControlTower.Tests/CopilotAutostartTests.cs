@@ -599,6 +599,48 @@ public class CopilotAutostartTests : IDisposable
         Assert.True(environment.SupportsCopilotAutostart);
     }
 
+    [Fact]
+    public void CopilotCompatibleWrapper_GetsSessionOptionsButNeverTheUpdateStep()
+    {
+        var catalog = new LaunchEnvironmentCatalog(
+            new[]
+            {
+                new LaunchEnvironment(
+                    "wrapper", "Wrapper", LaunchEnvironmentKind.Terminal, "launcher",
+                    arguments: "copilot", copilotCompatible: true)
+            },
+            "wrapper");
+        var project = LocalProject();
+        project.Launch.Environment = "wrapper";
+        project.Launch.CopilotAutostart = new CopilotAutostart
+        {
+            Enabled = true,
+            Yolo = true,
+            CheckForUpdates = true,
+            SessionMode = CopilotSessionMode.Continue
+        };
+
+        var started = new List<ProcessStartInfo>();
+        var result = new WindowsLaunchService(new ToolSettings { LaunchEnvironments = catalog }, started.Add)
+            .Launch(project, LaunchTargetKind.Code);
+
+        Assert.True(result.Success);
+        var script = DecodeScript(Assert.Single(started));
+        Assert.EndsWith("; & 'launcher' copilot '--yolo' '--continue'", script);
+        Assert.DoesNotContain("update", script);
+    }
+
+    [Fact]
+    public void CopilotCompatible_OnlyAppliesToTerminalEnvironments()
+    {
+        var editor = new LaunchEnvironment(
+            "cursor", "Cursor", LaunchEnvironmentKind.Editor, "cursor", copilotCompatible: true);
+
+        Assert.False(editor.CopilotCompatible);
+        Assert.False(editor.IsCopilotCli);
+        Assert.True(editor.SupportsCopilotUpdateCheck);
+    }
+
     // ------------------------------------------- continue + update checking
 
     [Fact]

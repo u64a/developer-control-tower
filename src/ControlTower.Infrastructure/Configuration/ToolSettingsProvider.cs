@@ -137,7 +137,7 @@ namespace ControlTower.Infrastructure.Configuration
                 }
 
                 var command = FirstNonEmpty(spec.Command, baseline?.Command);
-                if (string.IsNullOrWhiteSpace(command) || HasControlChars(command) || command.IndexOf('"') >= 0)
+                if (!LaunchEnvironmentRules.IsValidCommand(command))
                 {
                     issues.Add(new ValidationIssue(
                         IssueSeverity.Warning,
@@ -148,7 +148,7 @@ namespace ControlTower.Infrastructure.Configuration
 
                 var args = spec.Args ?? baseline?.Arguments ?? string.Empty;
                 var remoteCommand = spec.RemoteCommand ?? baseline?.RemoteCommand ?? string.Empty;
-                if (HasControlChars(args) || HasControlChars(remoteCommand))
+                if (!LaunchEnvironmentRules.IsSingleLine(args) || !LaunchEnvironmentRules.IsSingleLine(remoteCommand))
                 {
                     issues.Add(new ValidationIssue(
                         IssueSeverity.Warning,
@@ -174,6 +174,17 @@ namespace ControlTower.Infrastructure.Configuration
                     }
                 }
 
+                // Built-ins keep their own identity: only a custom terminal
+                // can be declared a Copilot CLI wrapper.
+                var copilotCompatible = false;
+                if (baseline == null && !LaunchEnvironmentRules.TryParseFlag(spec.CopilotCompatible, out copilotCompatible))
+                {
+                    issues.Add(new ValidationIssue(
+                        IssueSeverity.Warning,
+                        "settings/launch/invalid-copilot-compatible",
+                        $"Ignored copilot_compatible for launch environment '{id}' — it must be true or false."));
+                }
+
                 var merged = new LaunchEnvironment(
                     id,
                     FirstNonEmpty(spec.Name, baseline?.DisplayName, id),
@@ -182,7 +193,8 @@ namespace ControlTower.Infrastructure.Configuration
                     args.Trim(),
                     remoteCommand.Trim(),
                     icon,
-                    baseline?.IsBuiltIn ?? false);
+                    baseline?.IsBuiltIn ?? false,
+                    copilotCompatible);
 
                 if (index >= 0)
                 {
@@ -407,6 +419,7 @@ namespace ControlTower.Infrastructure.Configuration
                             merged.Args = incoming.Args ?? merged.Args;
                             merged.RemoteCommand = incoming.RemoteCommand ?? merged.RemoteCommand;
                             merged.Icon = incoming.Icon ?? merged.Icon;
+                            merged.CopilotCompatible = incoming.CopilotCompatible ?? merged.CopilotCompatible;
                         }
                     }
                 }

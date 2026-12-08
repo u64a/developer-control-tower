@@ -62,6 +62,14 @@ namespace ControlTower.Infrastructure.Yaml.Dto
 
         [YamlMember(Alias = "icon")]
         public string Icon { get; set; }
+
+        /// <summary>
+        /// <c>true</c> when a terminal command accepts Copilot CLI's session
+        /// options. Read as text so a mistyped value raises a warning instead
+        /// of failing the whole settings file.
+        /// </summary>
+        [YamlMember(Alias = "copilot_compatible")]
+        public string CopilotCompatible { get; set; }
     }
 
     public sealed class ToolingDto

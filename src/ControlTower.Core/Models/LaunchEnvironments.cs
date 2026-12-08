@@ -30,8 +30,10 @@ namespace ControlTower.Core.Models
             string arguments = null,
             string remoteCommand = null,
             string iconPath = null,
-            bool isBuiltIn = false)
+            bool isBuiltIn = false,
+            bool copilotCompatible = false)
         {
+            CopilotCompatible = copilotCompatible && kind == LaunchEnvironmentKind.Terminal;
             Id = id ?? string.Empty;
             DisplayName = string.IsNullOrWhiteSpace(displayName) ? Id : displayName.Trim();
             Kind = kind;
@@ -66,10 +68,34 @@ namespace ControlTower.Core.Models
         public bool IsBuiltIn { get; }
 
         /// <summary>
-        /// True when this environment runs Copilot CLI itself, either as the
-        /// built-in or as a custom environment pointing at the same command.
+        /// True when a custom terminal environment declares that its command
+        /// line accepts Copilot CLI's session options, typically a launcher
+        /// that wraps Copilot CLI (<c>copilot_compatible: true</c>).
+        /// </summary>
+        public bool CopilotCompatible { get; }
+
+        /// <summary>
+        /// True when this environment runs Copilot CLI: the built-in, a custom
+        /// environment pointing at the same command, or a terminal environment
+        /// declared Copilot-compatible.
         /// </summary>
         public bool IsCopilotCli
+        {
+            get { return RunsCopilotCommand || CopilotCompatible; }
+        }
+
+        /// <summary>
+        /// True when launching into this environment may run
+        /// <c>copilot update</c> first. A wrapper only declares that it takes
+        /// Copilot's session options, so the update subcommand is never sent
+        /// to it; editors start the built-in Copilot CLI beside them.
+        /// </summary>
+        public bool SupportsCopilotUpdateCheck
+        {
+            get { return Kind == LaunchEnvironmentKind.Editor || RunsCopilotCommand; }
+        }
+
+        private bool RunsCopilotCommand
         {
             get
             {

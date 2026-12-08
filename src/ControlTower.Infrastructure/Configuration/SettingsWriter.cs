@@ -38,13 +38,18 @@ namespace ControlTower.Infrastructure.Configuration
         /// Global archive root. Empty restores the profile-based default;
         /// <c>null</c> preserves the existing setting.
         /// </param>
+        /// <param name="launchEnvironments">
+        /// The complete <c>launch.environments</c> section to write, keyed by
+        /// id. <c>null</c> carries the existing entries over unchanged.
+        /// </param>
         public void Write(
             string settingsPath,
             IReadOnlyList<RepoStore> stores,
             string libraryPath,
             UpdateOptions updateOptions,
             string defaultLaunchEnvironment,
-            string archiveStorageRoot = null)
+            string archiveStorageRoot = null,
+            IReadOnlyDictionary<string, LaunchEnvironmentOverride> launchEnvironments = null)
         {
             var existingLaunch = ReadExistingLaunch(settingsPath);
             var existingArchive = ReadExistingArchive(settingsPath);
@@ -116,8 +121,8 @@ namespace ControlTower.Infrastructure.Configuration
                 }
             }
 
-            var environments = existingLaunch?.Environments;
-            var hasEnvironments = environments != null && environments.Count > 0;
+            var environments = launchEnvironments ?? ToOverrides(existingLaunch);
+            var hasEnvironments = environments.Count > 0;
             if (!string.IsNullOrEmpty(defaultEnvironment) || hasEnvironments)
             {
                 sb.AppendLine();
@@ -137,7 +142,7 @@ namespace ControlTower.Infrastructure.Configuration
                             continue;
                         }
 
-                        var env = kvp.Value ?? new LaunchEnvironmentDto();
+                        var env = kvp.Value ?? new LaunchEnvironmentOverride();
                         sb.AppendLine($"    {YamlScalar.Quote(kvp.Key)}:");
                         var any = false;
                         any |= AppendField(sb, "name", env.Name);
@@ -146,6 +151,11 @@ namespace ControlTower.Infrastructure.Configuration
                         any |= AppendField(sb, "args", env.Args);
                         any |= AppendField(sb, "remote_command", env.RemoteCommand);
                         any |= AppendField(sb, "icon", env.Icon);
+                        if (LaunchEnvironmentRules.TryParseFlag(env.CopilotCompatible, out var copilotCompatible) && copilotCompatible)
+                        {
+                            sb.AppendLine("      copilot_compatible: true");
+                            any = true;
+                        }
                         if (!any)
                         {
                             sb.AppendLine("      {}");
@@ -170,6 +180,48 @@ namespace ControlTower.Infrastructure.Configuration
 
             sb.AppendLine($"      {key}: {YamlScalar.Quote(value)}");
             return true;
+        }
+
+        /// <summary>
+        /// The <c>launch.environments</c> entries stored in one settings file,
+        /// keyed by normalized id. Empty when the file is missing, malformed,
+        /// or defines none.
+        /// </summary>
+        public static Dictionary<string, LaunchEnvironmentOverride> ReadLaunchEnvironments(string settingsPath)
+        {
+            return ToOverrides(ReadExistingLaunch(settingsPath));
+        }
+
+        private static Dictionary<string, LaunchEnvironmentOverride> ToOverrides(LaunchSettingsDto launch)
+        {
+            var result = new Dictionary<string, LaunchEnvironmentOverride>(System.StringComparer.Ordinal);
+            if (launch?.Environments == null)
+            {
+                return result;
+            }
+
+            foreach (var kvp in launch.Environments)
+            {
+                var id = LaunchEnvironmentCatalog.Normalize(kvp.Key);
+                if (id.Length == 0)
+                {
+                    continue;
+                }
+
+                var dto = kvp.Value ?? new LaunchEnvironmentDto();
+                result[id] = new LaunchEnvironmentOverride
+                {
+                    Name = dto.Name,
+                    Type = dto.Type,
+                    Command = dto.Command,
+                    Args = dto.Args,
+                    RemoteCommand = dto.RemoteCommand,
+                    Icon = dto.Icon,
+                    CopilotCompatible = dto.CopilotCompatible
+                };
+            }
+
+            return result;
         }
 
         private static LaunchSettingsDto ReadExistingLaunch(string settingsPath)

@@ -425,7 +425,8 @@ namespace ControlTower.Desktop
                 legacyInstallRoot: _root.LegacyInstallRoot,
                 launchEnvironments: _session.LaunchEnvironments,
                 archiveStorageRoot: _session.ConfiguredArchiveStorageRootPath,
-                effectiveArchiveStorageRoot: _session.ArchiveStorageRootPath);
+                effectiveArchiveStorageRoot: _session.ArchiveStorageRootPath,
+                launchEnvironmentEntries: SettingsWriter.ReadLaunchEnvironments(_settingsPath));
             dialog.Owner = this;
 
             var result = dialog.ShowDialog();
@@ -448,7 +449,8 @@ namespace ControlTower.Desktop
                     dialog.ResultLibraryPath,
                     dialog.ResultUpdateOptions,
                     dialog.ResultDefaultLaunchEnvironment,
-                    dialog.ResultArchiveStorageRoot);
+                    dialog.ResultArchiveStorageRoot,
+                    dialog.ResultLaunchEnvironments);
 
                 if (dialog.UpdateLaunched)
                 {
