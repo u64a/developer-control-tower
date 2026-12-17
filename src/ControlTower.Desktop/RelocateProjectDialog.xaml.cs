@@ -36,6 +36,10 @@ namespace ControlTower.Desktop
             {
                 e.Cancel = true;
             }
+            else if (_vm.IsPreflighting)
+            {
+                _vm.Cancel();
+            }
         }
 
         private async void PreflightClick(object sender, RoutedEventArgs e)

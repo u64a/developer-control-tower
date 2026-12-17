@@ -138,13 +138,19 @@ namespace ControlTower.Desktop.ViewModels
         public bool CopyIgnoredFiles
         {
             get => _copyIgnoredFiles;
-            set => Set(ref _copyIgnoredFiles, value);
+            set
+            {
+                if (Set(ref _copyIgnoredFiles, value)) ResetPreflightFlags();
+            }
         }
 
         public bool DeleteSourceAfterSuccess
         {
             get => _deleteSourceAfterSuccess;
-            set => Set(ref _deleteSourceAfterSuccess, value);
+            set
+            {
+                if (Set(ref _deleteSourceAfterSuccess, value)) ResetPreflightFlags();
+            }
         }
 
         public bool IsPreflighting
@@ -240,28 +246,25 @@ namespace ControlTower.Desktop.ViewModels
                 PreflightSummary = "Running preflight…";
 
                 var req = BuildRequest();
-                var result = await Task.Run(() => _relocateService.PreflightAsync(req, ct).GetAwaiter().GetResult(), ct);
+                var result = await Task.Run(() => _relocateService.PreflightAsync(req, ct), ct);
+                ct.ThrowIfCancellationRequested();
 
-                await _dispatcher.InvokeAsync(() =>
+                HasNeedsPush = result.NeedsPush;
+                if (result.OkToRelocate)
                 {
-                    HasNeedsPush = result.NeedsPush;
-                    if (result.OkToRelocate)
+                    IsPreflightGreen = true;
+                    IsPreflightYellow = result.Warnings.Count > 0;
+                    var summary = $"Preflight OK. {result.IgnoredFilesCount} ignored entries ({FormatBytes(result.IgnoredFilesBytes)}).";
+                    if (result.Warnings.Count > 0)
                     {
-                        IsPreflightGreen = true;
-                        IsPreflightYellow = result.Warnings.Count > 0;
-                        var summary = $"Preflight OK. {result.IgnoredFilesCount} ignored entries ({FormatBytes(result.IgnoredFilesBytes)}).";
-                        if (result.Warnings.Count > 0)
-                        {
-                            summary += " Warnings: " + string.Join("; ", result.Warnings);
-                        }
-                        PreflightSummary = summary;
+                        summary += " Warnings: " + string.Join("; ", result.Warnings);
                     }
-                    else
-                    {
-                        IsPreflightGreen = false;
-                        PreflightSummary = "Preflight blocked: " + string.Join(" | ", result.Issues);
-                    }
-                });
+                    PreflightSummary = summary;
+                }
+                else
+                {
+                    PreflightSummary = "Preflight blocked: " + string.Join(" | ", result.Issues);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -307,7 +310,7 @@ namespace ControlTower.Desktop.ViewModels
                 var progress = new Progress<RelocateStepUpdate>(u => MarshalStepUpdate(u));
 
                 var req = BuildRequest();
-                var result = await _relocateService.RelocateAsync(req, progress, ct);
+                var result = await Task.Run(() => _relocateService.RelocateAsync(req, progress, ct), ct);
 
                 if (result.Success)
                 {
@@ -346,9 +349,9 @@ namespace ControlTower.Desktop.ViewModels
                 var req = BuildRequest();
                 _cts?.Dispose();
                 _cts = new CancellationTokenSource();
-                var result = await Task.Run(
-                    () => _relocateService.PushSourceAsync(req, _cts.Token).GetAwaiter().GetResult(),
-                    _cts.Token);
+                var ct = _cts.Token;
+                var result = await Task.Run(() => _relocateService.PushSourceAsync(req, ct), ct);
+                ct.ThrowIfCancellationRequested();
                 if (result.State == RelocateStepState.Done)
                 {
                     PreflightSummary = "Push succeeded. Re-running preflight…";
@@ -356,17 +359,23 @@ namespace ControlTower.Desktop.ViewModels
                 else
                 {
                     PreflightSummary = "Push failed: " + result.Detail;
-                    IsPreflighting = false;
                     return;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                PreflightSummary = "Push cancelled.";
+                return;
             }
             catch (Exception ex)
             {
                 PreflightSummary = "Push error: " + ex.Message;
-                IsPreflighting = false;
                 return;
             }
-            IsPreflighting = false;
+            finally
+            {
+                IsPreflighting = false;
+            }
             await RunPreflightAsync();
         }
 
@@ -455,6 +464,7 @@ namespace ControlTower.Desktop.ViewModels
 
         private void ResetPreflightFlags()
         {
+            if (IsPreflighting) Cancel();
             if (_isPreflightGreen || _isPreflightYellow || HasNeedsPush)
             {
                 IsPreflightGreen = false;

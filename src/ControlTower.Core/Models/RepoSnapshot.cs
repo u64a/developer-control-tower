@@ -199,8 +199,10 @@ namespace ControlTower.Core.Models
 
         public int BehindBy { get; set; }
 
+        public ProjectActivity Activity { get; set; } = ProjectActivity.Unknown;
         public string ActivitySummary { get; set; }
 
+        public ProjectRisk Risk { get; set; } = ProjectRisk.NeedsRefresh;
         public string RiskSummary { get; set; }
 
         public string StatusLine { get; set; }

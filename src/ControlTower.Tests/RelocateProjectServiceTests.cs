@@ -513,6 +513,19 @@ public class RelocateProjectServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task PushSourceAsync_LocalRequiresAnExistingSource()
+    {
+        var sut = MakeService(out _, out _, out _, out _);
+        var request = NewRequest("example");
+        request.SourceLocalPath = Path.Combine(_root, "missing");
+        var missing = await sut.PushSourceAsync(request, CancellationToken.None);
+        Assert.Equal(RelocateStepState.Failed, missing.State);
+        request.SourceLocalPath = MakeSourceFolder("source");
+        var success = await sut.PushSourceAsync(request, CancellationToken.None);
+        Assert.Equal(RelocateStepState.Done, success.State);
+    }
+
+    [Fact]
     public async Task RelocateAsync_CancelAfterVerification_DoesNotRebindOrRemoveSource()
     {
         var sut = MakeService(out var inspector, out var clone, out var registration, out var operationLock);

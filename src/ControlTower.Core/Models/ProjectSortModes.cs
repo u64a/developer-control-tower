@@ -14,4 +14,8 @@ namespace ControlTower.Core.Models
 
         public const string Default = Name;
     }
+
+    // Declaration order is the portfolio sort priority within each group.
+    public enum ProjectRisk { Unavailable, Dirty, Stale, Unpublished, Healthy, NeedsRefresh }
+    public enum ProjectActivity { Today, Recent, NoSignal, Stale, Unknown }
 }

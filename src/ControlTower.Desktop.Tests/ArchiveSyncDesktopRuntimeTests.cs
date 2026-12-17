@@ -587,7 +587,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     [Fact]
     public async Task ProjectRow_SameReferenceOverviewMutation_RaisesBindingVisibleChange()
     {
-        await RunOnStaAsync(async () =>
+        await StaDispatcher.RunAsync(async () =>
         {
             var overview = CreateArchiveProject(
                 "archive-main",
@@ -958,42 +958,6 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             new NoOpCloneService(),
             new NoOpArchiveStateStore(),
             new NoOpArchiveReleaseClient());
-    }
-
-    private static Task RunOnStaAsync(Func<Task> body)
-    {
-        var completion = new TaskCompletionSource<object?>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
-        {
-            var dispatcher = Dispatcher.CurrentDispatcher;
-            SynchronizationContext.SetSynchronizationContext(
-                new DispatcherSynchronizationContext(dispatcher));
-
-            dispatcher.BeginInvoke(new Action(async () =>
-            {
-                try
-                {
-                    await body();
-                    completion.SetResult(null);
-                }
-                catch (Exception ex)
-                {
-                    completion.SetException(ex);
-                }
-                finally
-                {
-                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
-                }
-            }));
-
-            Dispatcher.Run();
-        });
-
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.IsBackground = true;
-        thread.Start();
-        return completion.Task;
     }
 
     private static void TryDeleteDirectory(string path)

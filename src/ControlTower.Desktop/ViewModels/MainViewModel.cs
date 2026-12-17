@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using ControlTower.Core.Composition;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
@@ -1490,14 +1491,6 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        // Ungrouped sorts last; everything else alphabetical.
-        private static string GroupSortKey(string group)
-        {
-            return string.Equals(group, "Ungrouped", StringComparison.OrdinalIgnoreCase)
-                ? "\uFFFFUngrouped"
-                : (group ?? string.Empty);
-        }
-
         public bool IsGroupCollapsed(string group)
         {
             _collapsedGroups ??= _groupCollapse.Read();
@@ -2541,57 +2534,7 @@ namespace ControlTower.Desktop.ViewModels
 
         private void ApplyProjectView(string preferredProjectId)
         {
-            var items = _allProjects.ToList();
-
-            if (!string.IsNullOrWhiteSpace(SearchText))
-            {
-                var search = SearchText.Trim().ToLowerInvariant();
-                items = items.Where(project =>
-                        (!string.IsNullOrWhiteSpace(project.DisplayName) && project.DisplayName.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.RepoLocation) && project.RepoLocation.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.LocalPath) && project.LocalPath.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.Branch) && project.Branch.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.Summary) && project.Summary.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.WorkspaceMode) && project.WorkspaceMode.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.RiskSummary) && project.RiskSummary.ToLowerInvariant().Contains(search)))
-                    .ToList();
-            }
-
-            if (_stateFilter.HasValue)
-            {
-                items = items.Where(project => project.RepoState == _stateFilter.Value).ToList();
-            }
-
-            if (ShowAttentionOnly)
-            {
-                items = items.Where(NeedsAttention).ToList();
-            }
-
-            if (string.Equals(SelectedSortMode, ProjectSortModes.Name))
-            {
-                items = items.OrderBy(project => project.DisplayName).ToList();
-            }
-            else if (string.Equals(SelectedSortMode, ProjectSortModes.RecentActivity))
-            {
-                items = items
-                    .OrderBy(project => RankActivity(project.ActivitySummary))
-                    .ThenBy(project => RankRisk(project.RiskSummary))
-                    .ThenBy(project => project.DisplayName)
-                    .ToList();
-            }
-            else
-            {
-                items = items
-                    .OrderBy(project => RankRisk(project.RiskSummary))
-                    .ThenBy(project => RankActivity(project.ActivitySummary))
-                    .ThenBy(project => project.DisplayName)
-                    .ToList();
-            }
-
-            // Group folders: keep groups contiguous + ordered (Ungrouped last),
-            // preserving the within-group sort above. OrderBy is stable.
-            items = items.OrderBy(project => GroupSortKey(project.Group)).ToList();
-
+            var items = ProjectViewPolicy.Apply(_allProjects, SearchText, _stateFilter, ShowAttentionOnly, SelectedSortMode);
             var selectedId = !string.IsNullOrWhiteSpace(preferredProjectId)
                 ? preferredProjectId
                 : (SelectedProject == null ? string.Empty : SelectedProject.Id);
@@ -2818,81 +2761,5 @@ namespace ControlTower.Desktop.ViewModels
                 default: return "Unknown";
             }
         }
-
-        private static bool NeedsAttention(ProjectOverview project)
-        {
-            var risk = project == null ? string.Empty : project.RiskSummary;
-            return !string.Equals(risk, "Healthy") &&
-                   !string.Equals(risk, "Local only") &&
-                   !string.Equals(risk, "Branch not published");
-        }
-
-        private static int RankRisk(string riskSummary)
-        {
-            if (string.IsNullOrWhiteSpace(riskSummary))
-            {
-                return 5;
-            }
-
-            var value = riskSummary.ToLowerInvariant();
-            if (value.Contains("unavailable"))
-            {
-                return 0;
-            }
-
-            if (value.Contains("needs attention"))
-            {
-                return 1;
-            }
-
-            if (value.Contains("stale"))
-            {
-                return 2;
-            }
-
-            if (value.Contains("local only"))
-            {
-                return 3;
-            }
-
-            if (value.Contains("branch not published"))
-            {
-                return 3;
-            }
-
-            if (value.Contains("healthy"))
-            {
-                return 4;
-            }
-
-            return 5;
-        }
-
-        private static int RankActivity(string activitySummary)
-        {
-            if (string.IsNullOrWhiteSpace(activitySummary))
-            {
-                return 5;
-            }
-
-            var value = activitySummary.ToLowerInvariant();
-            if (value.Contains("today"))
-            {
-                return 0;
-            }
-
-            if (value.Contains("updated "))
-            {
-                return 1;
-            }
-
-            if (value.Contains("stale"))
-            {
-                return 3;
-            }
-
-            return 2;
-        }
-
     }
 }
