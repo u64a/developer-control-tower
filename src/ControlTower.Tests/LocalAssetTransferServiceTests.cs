@@ -128,6 +128,37 @@ public class LocalAssetTransferServiceTests
     }
 
     [Fact]
+    public void FileCollection_PreviewFiltersBothDirectionsAndNeverCopiesMetadata()
+    {
+        var (lib, target) = MakeFolders();
+        try
+        {
+            var asset = MakeSkillAsset(lib, "demo", new Dictionary<string, string>
+            {
+                ["guide.md"] = "library", ["asset.yml"] = "metadata", ["other.md"] = "other",
+            });
+            asset.Files = ["guide.md", "asset.yml", "other.md", "missing.md"];
+            asset.DefaultTargetOverride = "docs/{asset_id}";
+            var type = new AssetType { Layout = AssetLayout.FileCollection, DefaultTarget = "fallback" };
+            var svc = new LocalAssetTransferService();
+            var push = svc.PreparePush(asset, type, lib, target, ["GUIDE.md", "asset.yml", "missing.md"]);
+            Assert.Equal("guide.md", Assert.Single(push.Changes).RelativePath);
+            Assert.Contains(push.Warnings, warning => warning.Contains("missing.md"));
+            Assert.False(Directory.Exists(push.ResolvedTargetPath));
+
+            var deployed = Directory.CreateDirectory(Path.Combine(target, "docs", "demo"));
+            File.WriteAllText(Path.Combine(deployed.FullName, "guide.md"), "project");
+            File.WriteAllText(Path.Combine(deployed.FullName, "asset.yml"), "different");
+            File.WriteAllText(Path.Combine(deployed.FullName, "ignored.md"), "ignored");
+            var pull = svc.PreparePull(asset, type, lib, target);
+            var change = Assert.Single(pull.Changes);
+            Assert.Equal("guide.md", change.RelativePath);
+            Assert.False(change.Apply);
+        }
+        finally { Cleanup(lib, target); }
+    }
+
+    [Fact]
     public void PreparePush_FileCollection_RootedFilePathRejected()
     {
         var (lib, target) = MakeFolders();

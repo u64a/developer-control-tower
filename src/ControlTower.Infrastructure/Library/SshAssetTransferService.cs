@@ -20,9 +20,6 @@ namespace ControlTower.Infrastructure.Library
     /// </summary>
     public sealed class SshAssetTransferService : IAssetTransferService
     {
-        private static readonly HashSet<string> ExcludedFileNames =
-            new(StringComparer.OrdinalIgnoreCase) { "asset.yml" };
-
         private readonly IStoreProvider _storeProvider;
         private readonly ICredentialStore _credentialStore;
         private readonly SshNetClientFactory _sshClientFactory;
@@ -86,10 +83,7 @@ namespace ControlTower.Infrastructure.Library
             }
 
             plan.RemoteIsWindows = remoteIsWindows;
-            var targetRel = !string.IsNullOrWhiteSpace(asset.DefaultTargetOverride)
-                ? asset.DefaultTargetOverride
-                : assetType.DefaultTarget;
-            targetRel = (targetRel ?? string.Empty).Replace("{asset_id}", asset.Id);
+            var targetRel = AssetTransferFiles.Target(asset, assetType);
 
             if (!LibraryPathContainment.TryResolveRemoteTarget(
                     remoteRoot,
@@ -110,45 +104,7 @@ namespace ControlTower.Infrastructure.Library
                 return plan;
             }
 
-            // Build source file list — same rules as LocalAssetTransferService.
-            List<string> sourceFiles;
-            if (assetType.Layout == AssetLayout.FileCollection)
-            {
-                var manifest = (asset.Files ?? new List<string>())
-                    .Where(f => !string.IsNullOrWhiteSpace(f))
-                    .Select(f => f.Replace('/', Path.DirectorySeparatorChar))
-                    .ToList();
-
-                if (includedFiles != null)
-                {
-                    var requested = new HashSet<string>(
-                        includedFiles.Select(f => f.Replace('/', Path.DirectorySeparatorChar)),
-                        StringComparer.OrdinalIgnoreCase);
-                    manifest = manifest.Where(m => requested.Contains(m)).ToList();
-                }
-
-                sourceFiles = new List<string>();
-                foreach (var rel in manifest)
-                {
-                    if (!IsSafeRelative(rel))
-                    {
-                        plan.Warnings.Add($"Skipping unsafe file path '{rel}'.");
-                        continue;
-                    }
-                    var srcAbs = Path.GetFullPath(Path.Combine(asset.AbsoluteRoot, rel));
-                    if (!IsUnder(srcAbs, asset.AbsoluteRoot) || !File.Exists(srcAbs))
-                    {
-                        plan.Warnings.Add($"Skipping '{rel}' (missing or escapes asset root).");
-                        continue;
-                    }
-                    sourceFiles.Add(rel);
-                }
-            }
-            else
-            {
-                sourceFiles = WalkAssetFiles(asset.AbsoluteRoot, plan.Warnings);
-            }
-
+            var sourceFiles = AssetTransferFiles.PushSources(asset, assetType, includedFiles, plan.Warnings);
             // Open SFTP for diff + later apply.
             try
             {
@@ -418,10 +374,7 @@ namespace ControlTower.Infrastructure.Library
             }
 
             plan.RemoteIsWindows = remoteIsWindows;
-            var targetRel = !string.IsNullOrWhiteSpace(asset.DefaultTargetOverride)
-                ? asset.DefaultTargetOverride
-                : assetType.DefaultTarget;
-            targetRel = (targetRel ?? string.Empty).Replace("{asset_id}", asset.Id);
+            var targetRel = AssetTransferFiles.Target(asset, assetType);
 
             if (!LibraryPathContainment.TryResolveRemoteTarget(
                     remoteRoot,
@@ -450,16 +403,14 @@ namespace ControlTower.Infrastructure.Library
                 }
 
                 // Recursively list remote files.
-                var manifest = (asset.Files ?? new List<string>())
-                    .Select(f => f.Replace('/', Path.DirectorySeparatorChar))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var manifest = AssetTransferFiles.Manifest(asset);
 
                 foreach (var remoteFile in EnumerateRemoteFiles(sftp, remoteDirSftp))
                 {
                     var relSftp = remoteFile.Substring(remoteDirSftp.Length).TrimStart('/');
                     var rel = relSftp.Replace('/', Path.DirectorySeparatorChar);
 
-                    if (string.Equals(Path.GetFileName(rel), "asset.yml", StringComparison.OrdinalIgnoreCase))
+                    if (AssetTransferFiles.IsMetadata(rel))
                     {
                         continue;
                     }
@@ -470,7 +421,7 @@ namespace ControlTower.Infrastructure.Library
                     }
 
                     var tgtAbs = Path.GetFullPath(Path.Combine(asset.AbsoluteRoot, rel));
-                    if (!IsUnder(tgtAbs, asset.AbsoluteRoot))
+                    if (!AssetTransferFiles.IsUnder(tgtAbs, asset.AbsoluteRoot))
                     {
                         plan.Warnings.Add($"Skipping '{rel}' (target escapes library asset root).");
                         continue;
@@ -831,45 +782,5 @@ namespace ControlTower.Infrastructure.Library
             return true;
         }
 
-        private static List<string> WalkAssetFiles(string root, IList<string> warnings)
-        {
-            var files = new List<string>();
-            WalkInto(new DirectoryInfo(root), root, files, warnings);
-            return files;
-        }
-
-        private static void WalkInto(DirectoryInfo dir, string assetRoot, List<string> files, IList<string> warnings)
-        {
-            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                warnings.Add($"Skipping reparse point '{dir.FullName}'.");
-                return;
-            }
-            foreach (var file in dir.EnumerateFiles())
-            {
-                if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                if (ExcludedFileNames.Contains(file.Name)) continue;
-                files.Add(Path.GetRelativePath(assetRoot, file.FullName));
-            }
-            foreach (var sub in dir.EnumerateDirectories())
-            {
-                WalkInto(sub, assetRoot, files, warnings);
-            }
-        }
-
-        private static bool IsSafeRelative(string rel)
-        {
-            if (string.IsNullOrWhiteSpace(rel) || Path.IsPathRooted(rel)) return false;
-            var segments = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
-            return segments.All(s => s != ".." && s.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
-        }
-
-        private static bool IsUnder(string path, string root)
-        {
-            var p = Path.GetFullPath(path);
-            var r = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return p.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(p, r, StringComparison.OrdinalIgnoreCase);
-        }
     }
 }

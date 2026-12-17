@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Security.Cryptography;
-using System.Text.RegularExpressions;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 
@@ -15,12 +13,6 @@ namespace ControlTower.Infrastructure.Library
     /// </summary>
     public sealed class LocalAssetTransferService : IAssetTransferService
     {
-        // Files inside an asset that describe metadata, not payload — never pushed.
-        private static readonly HashSet<string> ExcludedFileNames = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "asset.yml",
-        };
-
         public AssetPushPlan PreparePush(
             LibraryAsset asset,
             AssetType assetType,
@@ -48,16 +40,12 @@ namespace ControlTower.Infrastructure.Library
             };
 
             // Resolve target: asset override beats type default. Substitute {asset_id}.
-            var targetRel = !string.IsNullOrWhiteSpace(asset.DefaultTargetOverride)
-                ? asset.DefaultTargetOverride
-                : assetType.DefaultTarget;
-            targetRel = (targetRel ?? string.Empty).Replace("{asset_id}", asset.Id);
-            targetRel = targetRel.Replace('/', Path.DirectorySeparatorChar);
+            var targetRel = AssetTransferFiles.Target(asset, assetType).Replace('/', Path.DirectorySeparatorChar);
 
             var resolvedTarget = Path.GetFullPath(Path.Combine(targetProjectRoot, targetRel));
             var rootFull = Path.GetFullPath(targetProjectRoot)
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (!IsUnder(resolvedTarget, rootFull))
+            if (!AssetTransferFiles.IsUnder(resolvedTarget, rootFull))
             {
                 plan.Warnings.Add("Resolved target path falls outside the project root. Aborting plan.");
                 return plan;
@@ -70,59 +58,13 @@ namespace ControlTower.Infrastructure.Library
                 return plan;
             }
 
-            // Build the list of source files relative to the asset root.
-            List<string> sourceFiles;
-            if (assetType.Layout == AssetLayout.FileCollection)
-            {
-                // Manifest-driven. Validate every entry sits inside the asset root.
-                var manifest = (asset.Files ?? new List<string>())
-                    .Where(f => !string.IsNullOrWhiteSpace(f))
-                    .Select(f => f.Replace('/', Path.DirectorySeparatorChar))
-                    .ToList();
-
-                if (includedFiles != null)
-                {
-                    var requestedSet = new HashSet<string>(
-                        includedFiles.Select(f => f.Replace('/', Path.DirectorySeparatorChar)),
-                        StringComparer.OrdinalIgnoreCase);
-                    manifest = manifest.Where(m => requestedSet.Contains(m)).ToList();
-                }
-
-                sourceFiles = new List<string>();
-                foreach (var rel in manifest)
-                {
-                    if (!IsSafeRelative(rel))
-                    {
-                        plan.Warnings.Add($"Skipping unsafe file path '{rel}'.");
-                        continue;
-                    }
-                    var srcAbs = Path.GetFullPath(Path.Combine(asset.AbsoluteRoot, rel));
-                    if (!IsUnder(srcAbs, asset.AbsoluteRoot))
-                    {
-                        plan.Warnings.Add($"Skipping file '{rel}' (escapes asset root).");
-                        continue;
-                    }
-                    if (!File.Exists(srcAbs))
-                    {
-                        plan.Warnings.Add($"Manifest file '{rel}' missing on disk.");
-                        continue;
-                    }
-                    sourceFiles.Add(rel);
-                }
-            }
-            else
-            {
-                // Folder layout — walk the asset root, exclude metadata + reparse points.
-                sourceFiles = WalkAssetFiles(asset.AbsoluteRoot, plan.Warnings);
-            }
-
-            foreach (var rel in sourceFiles)
+            foreach (var rel in AssetTransferFiles.PushSources(asset, assetType, includedFiles, plan.Warnings))
             {
                 var srcAbs = Path.Combine(asset.AbsoluteRoot, rel);
                 var tgtAbs = Path.GetFullPath(Path.Combine(plan.ResolvedTargetPath, rel));
 
                 // Defence in depth: every per-file target must stay inside resolved target root.
-                if (!IsUnder(tgtAbs, plan.ResolvedTargetPath))
+                if (!AssetTransferFiles.IsUnder(tgtAbs, plan.ResolvedTargetPath))
                 {
                     plan.Warnings.Add($"Skipping '{rel}' (target escapes resolved root).");
                     continue;
@@ -198,7 +140,7 @@ namespace ControlTower.Infrastructure.Library
                     }
 
                     // Defence in depth — reject anything that doesn't stay under the resolved target root.
-                    if (!IsUnder(change.TargetAbsolutePath, plan.ResolvedTargetPath))
+                    if (!AssetTransferFiles.IsUnder(change.TargetAbsolutePath, plan.ResolvedTargetPath))
                     {
                         result.FilesSkipped++;
                         continue;
@@ -247,16 +189,12 @@ namespace ControlTower.Infrastructure.Library
 
             // Resolve the project-side asset folder using the same target template
             // we'd use for push. That's the canonical place a deployed asset lives.
-            var targetRel = !string.IsNullOrWhiteSpace(asset.DefaultTargetOverride)
-                ? asset.DefaultTargetOverride
-                : assetType.DefaultTarget;
-            targetRel = (targetRel ?? string.Empty).Replace("{asset_id}", asset.Id);
-            targetRel = targetRel.Replace('/', Path.DirectorySeparatorChar);
+            var targetRel = AssetTransferFiles.Target(asset, assetType).Replace('/', Path.DirectorySeparatorChar);
 
             var projectAssetFolder = Path.GetFullPath(Path.Combine(sourceProjectRoot, targetRel));
             var rootFull = Path.GetFullPath(sourceProjectRoot)
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (!IsUnder(projectAssetFolder, rootFull))
+            if (!AssetTransferFiles.IsUnder(projectAssetFolder, rootFull))
             {
                 plan.Warnings.Add("Resolved project asset path falls outside the project root. Aborting plan.");
                 return plan;
@@ -278,28 +216,15 @@ namespace ControlTower.Infrastructure.Library
 
             // Walk the project-side folder and build a plan whose Source = project,
             // Target = library. ApplyPush will then copy project -> library.
-            foreach (var srcAbs in Directory.EnumerateFiles(projectAssetFolder, "*", SearchOption.AllDirectories))
+            var manifest = assetType.Layout == AssetLayout.FileCollection ? AssetTransferFiles.Manifest(asset) : null;
+            foreach (var rel in AssetTransferFiles.Walk(projectAssetFolder, plan.Warnings))
             {
+                if (manifest != null && !manifest.Contains(rel)) continue;
+                var srcAbs = Path.Combine(projectAssetFolder, rel);
                 var info = new FileInfo(srcAbs);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                if (ExcludedFileNames.Contains(info.Name)) continue;
-
-                var rel = Path.GetRelativePath(projectAssetFolder, srcAbs);
-
-                // For FileCollection assets, only consider files in the asset's manifest.
-                if (assetType.Layout == AssetLayout.FileCollection)
-                {
-                    var manifest = (asset.Files ?? new List<string>())
-                        .Select(f => f.Replace('/', Path.DirectorySeparatorChar))
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    if (!manifest.Contains(rel))
-                    {
-                        continue;
-                    }
-                }
 
                 var tgtAbs = Path.GetFullPath(Path.Combine(asset.AbsoluteRoot, rel));
-                if (!IsUnder(tgtAbs, asset.AbsoluteRoot))
+                if (!AssetTransferFiles.IsUnder(tgtAbs, asset.AbsoluteRoot))
                 {
                     plan.Warnings.Add($"Skipping '{rel}' (target escapes library asset root).");
                     continue;
@@ -330,67 +255,6 @@ namespace ControlTower.Infrastructure.Library
             }
 
             return plan;
-        }
-
-        private static List<string> WalkAssetFiles(string root, IList<string> warnings)
-        {
-            var files = new List<string>();
-            var rootInfo = new DirectoryInfo(root);
-            WalkInto(rootInfo, root, files, warnings);
-            return files;
-        }
-
-        private static void WalkInto(DirectoryInfo dir, string assetRoot, List<string> files, IList<string> warnings)
-        {
-            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                warnings.Add($"Skipping reparse point '{dir.FullName}'.");
-                return;
-            }
-
-            foreach (var file in dir.EnumerateFiles())
-            {
-                if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    warnings.Add($"Skipping reparse point file '{file.FullName}'.");
-                    continue;
-                }
-                if (ExcludedFileNames.Contains(file.Name))
-                {
-                    continue;
-                }
-
-                var rel = Path.GetRelativePath(assetRoot, file.FullName);
-                files.Add(rel);
-            }
-
-            foreach (var sub in dir.EnumerateDirectories())
-            {
-                WalkInto(sub, assetRoot, files, warnings);
-            }
-        }
-
-        private static bool IsSafeRelative(string rel)
-        {
-            if (string.IsNullOrWhiteSpace(rel))
-            {
-                return false;
-            }
-            if (Path.IsPathRooted(rel))
-            {
-                return false;
-            }
-            // Reject any segment that is .. or contains invalid chars.
-            var segments = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
-            return segments.All(s => s != ".." && s.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
-        }
-
-        private static bool IsUnder(string path, string root)
-        {
-            var p = Path.GetFullPath(path);
-            var r = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return p.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(p, r, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool HashEquals(string a, string b)

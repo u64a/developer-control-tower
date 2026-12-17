@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Infrastructure.Diagnostics;
+using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
@@ -78,7 +81,7 @@ namespace ControlTower.Infrastructure.Library
             {
                 foreach (var assetDto in dto.Assets)
                 {
-                    if (string.IsNullOrWhiteSpace(assetDto.Id) || string.IsNullOrWhiteSpace(assetDto.Path))
+                    if (assetDto == null || string.IsNullOrWhiteSpace(assetDto.Id) || string.IsNullOrWhiteSpace(assetDto.Path))
                     {
                         continue;
                     }
@@ -236,7 +239,6 @@ namespace ControlTower.Infrastructure.Library
                 throw new InvalidOperationException("Library root not found.");
             }
 
-            // Write per-asset asset.yml.
             if (!LibraryPathContainment.TryResolveLocalDescendant(
                     libraryRoot,
                     asset.Path,
@@ -247,14 +249,31 @@ namespace ControlTower.Infrastructure.Library
                 throw new InvalidOperationException("Asset path rejected: " + issue);
             }
 
-            Directory.CreateDirectory(assetRoot);
-            WriteAssetYml(assetRoot, asset, fromProjectId);
+            var path = Path.Combine(Path.GetFullPath(libraryRoot), "library.yml");
+            var registry = ReadForUpdate<LibraryYamlDto>(path, out var index);
+            if (index?.Assets?.Any(a => string.Equals(a?.Id, asset.Id, StringComparison.OrdinalIgnoreCase)) == true)
+            {
+                return;
+            }
 
-            // Append to library.yml's assets list.
-            var libraryYml = Path.Combine(
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(libraryRoot)),
-                "library.yml");
-            AppendAssetToRegistry(libraryYml, asset);
+            var now = DateTime.UtcNow;
+            var date = now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var updated = string.IsNullOrWhiteSpace(asset.LastUpdated) ? date : asset.LastUpdated;
+            SetDefault(registry, "schema_version", "1");
+            SetDefault(registry, "generated_on", date);
+            registry.Children["last_updated"] = Text(date);
+            var assets = Sequence(registry, "assets");
+            assets.Add(new YamlMappingNode
+            {
+                { "id", Text(asset.Id) }, { "type", Text(asset.TypeId) }, { "path", Text(asset.Path) },
+                { "version", Text(VersionOf(asset)) }, { "last_updated", Text(updated) },
+                { "description", Text(asset.Description) },
+            });
+            if (!registry.Children.ContainsKey("audit")) registry.Add("audit", new YamlSequenceNode());
+
+            Directory.CreateDirectory(assetRoot);
+            UpdateDetail(assetRoot, asset, updated, fromProjectId, now, isPull: false);
+            WriteYaml(path, registry);
         }
 
         public void TouchAsset(string libraryRoot, string assetId, DateTime updatedUtc, string fromProjectId)
@@ -267,7 +286,7 @@ namespace ControlTower.Infrastructure.Library
             var asset = GetAsset(libraryRoot, assetId);
             if (asset == null || string.IsNullOrWhiteSpace(asset.AbsoluteRoot) || !Directory.Exists(asset.AbsoluteRoot))
             {
-                return;
+                throw new InvalidOperationException("Cannot update metadata: library asset not found.");
             }
 
             if (!LibraryPathContainment.TryValidateLocalDescendant(
@@ -280,230 +299,112 @@ namespace ControlTower.Infrastructure.Library
                 throw new InvalidOperationException("Asset path rejected: " + issue);
             }
 
-            // Round-trip the existing asset.yml so we preserve description/tags/
-            // files/default_target/version etc., overlaying only last_updated and
-            // a new source_history entry.
-            var assetYmlPath = Path.Combine(assetRoot, "asset.yml");
-            AssetYamlDto detail = null;
-            if (File.Exists(assetYmlPath))
-            {
-                try
-                {
-                    var deserializer = new DeserializerBuilder()
-                        .WithNamingConvention(UnderscoredNamingConvention.Instance)
-                        .IgnoreUnmatchedProperties()
-                        .Build();
-                    detail = deserializer.Deserialize<AssetYamlDto>(File.ReadAllText(assetYmlPath));
-                }
-                catch
-                {
-                    detail = null;
-                }
-            }
-            detail ??= new AssetYamlDto();
-
-            // Fill in anything missing from the in-memory asset so we don't lose
-            // metadata that was only in library.yml's index.
-            if (string.IsNullOrWhiteSpace(detail.Id)) detail.Id = asset.Id;
-            if (string.IsNullOrWhiteSpace(detail.Type)) detail.Type = asset.TypeId;
-            if (string.IsNullOrWhiteSpace(detail.Version)) detail.Version = string.IsNullOrWhiteSpace(asset.Version) ? "1.0.0" : asset.Version;
-            if (string.IsNullOrWhiteSpace(detail.Description)) detail.Description = asset.Description ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(detail.DefaultTarget) && !string.IsNullOrWhiteSpace(asset.DefaultTargetOverride))
-            {
-                detail.DefaultTarget = asset.DefaultTargetOverride;
-            }
-            if ((detail.Tags == null || detail.Tags.Count == 0) && asset.Tags != null && asset.Tags.Count > 0)
-            {
-                detail.Tags = new List<string>(asset.Tags);
-            }
-            if ((detail.Files == null || detail.Files.Count == 0) && asset.Files != null && asset.Files.Count > 0)
-            {
-                detail.Files = new List<string>(asset.Files);
-            }
-
-            detail.LastUpdated = updatedUtc.ToUniversalTime().ToString("yyyy-MM-dd");
-
-            // Build YAML
-            var sb = new StringBuilder();
-            sb.AppendLine("id: " + Yaml.YamlScalar.Quote(detail.Id));
-            sb.AppendLine("type: " + Yaml.YamlScalar.Quote(detail.Type));
-            sb.AppendLine("version: " + Yaml.YamlScalar.Quote(detail.Version));
-            sb.AppendLine("last_updated: " + Yaml.YamlScalar.Quote(detail.LastUpdated));
-            if (!string.IsNullOrWhiteSpace(detail.DefaultTarget))
-            {
-                sb.AppendLine("default_target: " + Yaml.YamlScalar.Quote(detail.DefaultTarget));
-            }
-            sb.AppendLine("description: " + Yaml.YamlScalar.Quote(detail.Description ?? string.Empty));
-            if (detail.Tags != null && detail.Tags.Count > 0)
-            {
-                sb.AppendLine("tags:");
-                foreach (var t in detail.Tags)
-                {
-                    sb.AppendLine("  - " + Yaml.YamlScalar.Quote(t));
-                }
-            }
-            if (detail.Files != null && detail.Files.Count > 0)
-            {
-                sb.AppendLine("files:");
-                foreach (var f in detail.Files)
-                {
-                    sb.AppendLine("  - " + Yaml.YamlScalar.Quote(f));
-                }
-            }
-            sb.AppendLine("source_history:");
-            // We don't currently round-trip existing entries from asset.yml
-            // (no DTO fields for them), so this becomes the latest entry only.
-            // Audit log captures the full append-only history.
-            if (!string.IsNullOrWhiteSpace(fromProjectId))
-            {
-                sb.AppendLine("  - from_project: " + Yaml.YamlScalar.Quote(fromProjectId));
-                sb.AppendLine("    action: pull");
-                sb.AppendLine("    on: " + updatedUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"));
-            }
-
-            // Atomic write
-            var tmp = assetYmlPath + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            File.Copy(tmp, assetYmlPath, true);
-            try { File.Delete(tmp); } catch { }
+            var utc = updatedUtc.ToUniversalTime();
+            UpdateDetail(assetRoot, asset, utc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                fromProjectId, utc, isPull: true);
         }
 
-        private static void WriteAssetYml(string assetRoot, LibraryAsset asset, string fromProjectId)
+        private static void UpdateDetail(string root, LibraryAsset asset, string updated,
+            string projectId, DateTime utc, bool isPull)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("id: " + Yaml.YamlScalar.Quote(asset.Id));
-            sb.AppendLine("type: " + Yaml.YamlScalar.Quote(asset.TypeId));
-            sb.AppendLine("version: " + Yaml.YamlScalar.Quote(string.IsNullOrWhiteSpace(asset.Version) ? "1.0.0" : asset.Version));
-            sb.AppendLine("last_updated: " + Yaml.YamlScalar.Quote(string.IsNullOrWhiteSpace(asset.LastUpdated) ? DateTime.UtcNow.ToString("yyyy-MM-dd") : asset.LastUpdated));
+            var path = Path.Combine(root, "asset.yml");
+            var detail = ReadForUpdate<AssetYamlDto>(path, out _);
+            SetDefault(detail, "id", asset.Id);
+            SetDefault(detail, "type", asset.TypeId);
+            SetDefault(detail, "version", VersionOf(asset));
+            detail.Children["last_updated"] = Text(updated);
+            SetDefault(detail, "description", asset.Description);
             if (!string.IsNullOrWhiteSpace(asset.DefaultTargetOverride))
-            {
-                sb.AppendLine("default_target: " + Yaml.YamlScalar.Quote(asset.DefaultTargetOverride));
-            }
-            sb.AppendLine("description: " + Yaml.YamlScalar.Quote(asset.Description ?? string.Empty));
-            if (asset.Tags != null && asset.Tags.Count > 0)
-            {
-                sb.AppendLine("tags:");
-                foreach (var t in asset.Tags)
-                {
-                    sb.AppendLine("  - " + Yaml.YamlScalar.Quote(t));
-                }
-            }
-            if (asset.Files != null && asset.Files.Count > 0)
-            {
-                sb.AppendLine("files:");
-                foreach (var f in asset.Files)
-                {
-                    sb.AppendLine("  - " + Yaml.YamlScalar.Quote(f));
-                }
-            }
-            sb.AppendLine("source_history:");
-            if (!string.IsNullOrWhiteSpace(fromProjectId))
-            {
-                sb.AppendLine("  - from_project: " + Yaml.YamlScalar.Quote(fromProjectId));
-                sb.AppendLine("    on: " + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"));
-            }
+                SetDefault(detail, "default_target", asset.DefaultTargetOverride);
+            if (asset.Tags?.Count > 0 && !detail.Children.ContainsKey("tags"))
+                detail.Add("tags", new YamlSequenceNode(asset.Tags.Select(Text)));
+            if (asset.Files?.Count > 0 && !detail.Children.ContainsKey("files"))
+                detail.Add("files", new YamlSequenceNode(asset.Files.Select(Text)));
 
-            var path = Path.Combine(assetRoot, "asset.yml");
-            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            var history = Sequence(detail, "source_history");
+            if (!string.IsNullOrWhiteSpace(projectId))
+            {
+                var entry = new YamlMappingNode { { "from_project", Text(projectId) } };
+                if (isPull) entry.Add("action", "pull");
+                entry.Add("on", Text(utc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)));
+                history.Add(entry);
+            }
+            WriteYaml(path, detail);
         }
 
-        private static void AppendAssetToRegistry(string libraryYml, LibraryAsset asset)
+        private static string VersionOf(LibraryAsset asset) =>
+            string.IsNullOrWhiteSpace(asset.Version) ? "1.0.0" : asset.Version;
+
+        private static YamlScalarNode Text(string value) =>
+            new(value ?? string.Empty) { Style = ScalarStyle.DoubleQuoted };
+
+        private static void SetDefault(YamlMappingNode map, string key, string value)
         {
-            // Read existing registry (or build a fresh one if missing).
-            LibraryYamlDto dto = null;
-            if (File.Exists(libraryYml))
+            if (!map.Children.TryGetValue(key, out var node) ||
+                (node is YamlScalarNode scalar && string.IsNullOrWhiteSpace(scalar.Value)))
+                map.Children[key] = Text(value);
+        }
+
+        private static YamlSequenceNode Sequence(YamlMappingNode map, string key)
+        {
+            if (map.Children.TryGetValue(key, out var node))
             {
-                try
-                {
-                    var deserializer = new DeserializerBuilder()
-                        .WithNamingConvention(UnderscoredNamingConvention.Instance)
-                        .IgnoreUnmatchedProperties()
-                        .Build();
-                    dto = deserializer.Deserialize<LibraryYamlDto>(File.ReadAllText(libraryYml));
-                }
-                catch
-                {
-                    dto = null;
-                }
+                if (node is YamlSequenceNode sequence) return sequence;
+                // Earlier versions wrote a bare "source_history:" when no project was supplied.
+                if (node is not YamlScalarNode { Value: null or "" })
+                    throw new InvalidDataException($"Expected a list for '{key}'.");
             }
-            dto ??= new LibraryYamlDto();
-            dto.Assets ??= new List<LibraryAssetIndexEntry>();
+            var result = new YamlSequenceNode();
+            map.Children[key] = result;
+            return result;
+        }
 
-            // Skip if already registered.
-            if (dto.Assets.Any(a => string.Equals(a.Id, asset.Id, StringComparison.OrdinalIgnoreCase)))
+        private static YamlMappingNode ReadForUpdate<T>(string path, out T value) where T : class
+        {
+            string content;
+            try
             {
-                return;
+                content = File.ReadAllText(path);
             }
-
-            dto.Assets.Add(new LibraryAssetIndexEntry
+            catch (FileNotFoundException)
             {
-                Id = asset.Id,
-                Type = asset.TypeId,
-                Path = asset.Path,
-                Version = string.IsNullOrWhiteSpace(asset.Version) ? "1.0.0" : asset.Version,
-                LastUpdated = string.IsNullOrWhiteSpace(asset.LastUpdated)
-                    ? DateTime.UtcNow.ToString("yyyy-MM-dd") : asset.LastUpdated,
-                Description = asset.Description ?? string.Empty,
-            });
-
-            // Emit a deterministic library.yml.
-            var sb = new StringBuilder();
-            sb.AppendLine("# Developer Control Tower asset library registry");
-            sb.AppendLine("schema_version: " + Yaml.YamlScalar.Quote("1"));
-            sb.AppendLine("generated_on: " + Yaml.YamlScalar.Quote(DateTime.UtcNow.ToString("yyyy-MM-dd")));
-            sb.AppendLine("last_updated: " + Yaml.YamlScalar.Quote(DateTime.UtcNow.ToString("yyyy-MM-dd")));
-            sb.AppendLine();
-
-            if (dto.AssetTypes != null && dto.AssetTypes.Count > 0)
-            {
-                sb.AppendLine("asset_types:");
-                foreach (var kvp in dto.AssetTypes)
-                {
-                    sb.AppendLine("  " + Yaml.YamlScalar.Quote(kvp.Key) + ":");
-                    if (!string.IsNullOrWhiteSpace(kvp.Value?.Layout))
-                    {
-                        sb.AppendLine("    layout: " + Yaml.YamlScalar.Quote(kvp.Value.Layout));
-                    }
-                    if (!string.IsNullOrWhiteSpace(kvp.Value?.DefaultTarget))
-                    {
-                        sb.AppendLine("    default_target: " + Yaml.YamlScalar.Quote(kvp.Value.DefaultTarget));
-                    }
-                    if (!string.IsNullOrWhiteSpace(kvp.Value?.Description))
-                    {
-                        sb.AppendLine("    description: " + Yaml.YamlScalar.Quote(kvp.Value.Description));
-                    }
-                }
-                sb.AppendLine();
+                value = null;
+                return new YamlMappingNode();
             }
 
-            sb.AppendLine("assets:");
-            foreach (var a in dto.Assets)
+            try
             {
-                sb.AppendLine("  - id: " + Yaml.YamlScalar.Quote(a.Id ?? string.Empty));
-                sb.AppendLine("    type: " + Yaml.YamlScalar.Quote(a.Type ?? string.Empty));
-                sb.AppendLine("    path: " + Yaml.YamlScalar.Quote(a.Path ?? string.Empty));
-                if (!string.IsNullOrWhiteSpace(a.Version))
-                {
-                    sb.AppendLine("    version: " + Yaml.YamlScalar.Quote(a.Version));
-                }
-                if (!string.IsNullOrWhiteSpace(a.LastUpdated))
-                {
-                    sb.AppendLine("    last_updated: " + Yaml.YamlScalar.Quote(a.LastUpdated));
-                }
-                if (!string.IsNullOrWhiteSpace(a.Description))
-                {
-                    sb.AppendLine("    description: " + Yaml.YamlScalar.Quote(a.Description));
-                }
+                // Validate known fields with the reader's schema, but edit the full tree
+                // so that unrecognised fields and earlier history survive a write.
+                var yaml = new YamlStream();
+                yaml.Load(new StringReader(content));
+                if (yaml.Documents.Count != 1 || yaml.Documents[0].RootNode is not YamlMappingNode root)
+                    throw new InvalidDataException($"Expected one mapping in {Path.GetFileName(path)}.");
+                value = new DeserializerBuilder()
+                    .WithNamingConvention(UnderscoredNamingConvention.Instance)
+                    .IgnoreUnmatchedProperties()
+                    .Build().Deserialize<T>(content);
+                return root;
             }
+            catch (YamlException ex)
+            {
+                throw new InvalidDataException($"Cannot update malformed {Path.GetFileName(path)}.", ex);
+            }
+        }
 
-            sb.AppendLine();
-            sb.AppendLine("audit: []");
-
-            // Atomic write
-            var tmp = libraryYml + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            File.Copy(tmp, libraryYml, true);
-            try { File.Delete(tmp); } catch { }
+        private static void WriteYaml(string path, YamlMappingNode root)
+        {
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var writer = new StreamWriter(temp, false, new UTF8Encoding(false)))
+                    new YamlStream(new YamlDocument(root)).Save(writer, assignAnchors: false);
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
         }
 
         private static LibraryAsset LoadAsset(string assetRoot, LibraryAssetIndexEntry indexEntry)

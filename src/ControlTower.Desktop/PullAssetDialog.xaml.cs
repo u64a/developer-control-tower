@@ -228,6 +228,7 @@ namespace ControlTower.Desktop
             var result = _transferService.ApplyPush(_currentPlan);
             if (result.Success)
             {
+                var metadataWarning = string.Empty;
                 if (result.FilesWritten > 0)
                 {
                     // Stamp asset.yml with today's date so the Library window
@@ -237,9 +238,9 @@ namespace ControlTower.Desktop
                         _libraryProvider.TouchAsset(_libraryRoot, _asset.Id,
                             DateTime.UtcNow, SelectedProject?.Id);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Non-fatal — files are already in the library.
+                        metadataWarning = " Metadata was not updated: " + ex.Message;
                     }
                     Pulled = true;
                 }
@@ -256,8 +257,9 @@ namespace ControlTower.Desktop
                     FilesSkipped = result.FilesSkipped,
                 });
                 StatusText.Text = "Pulled " + result.FilesWritten + " file(s) into library; " +
-                                  result.FilesSkipped + " skipped; " + result.FilesIdentical + " identical.";
-                StatusText.Foreground = FindResource("PositiveBrush") as System.Windows.Media.Brush ?? StatusText.Foreground;
+                                  result.FilesSkipped + " skipped; " + result.FilesIdentical + " identical." + metadataWarning;
+                StatusText.Foreground = FindResource(metadataWarning.Length == 0 ? "PositiveBrush" : "WarningBrush")
+                    as System.Windows.Media.Brush ?? StatusText.Foreground;
             }
             else
             {
