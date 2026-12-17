@@ -586,12 +586,17 @@ namespace ControlTower.Infrastructure.Registration
             return "ssh-remote+" + host + path;
         }
 
-        private static ProjectDefinition LoadExistingProject(string metadataRoot, ProjectRegistrationRequest request)
+        private ProjectDefinition LoadExistingProject(string metadataRoot, ProjectRegistrationRequest request)
         {
             // Prefer the central metadata stub. Fall back to any legacy in-repo
             // .controltower (SourcePath / LocalPath) so docs and external_refs
             // survive the one-time move from repo-local to central metadata.
-            var candidates = new[] { metadataRoot, request?.SourcePath, request?.LocalPath };
+            if (File.Exists(Path.Combine(metadataRoot, ".controltower", "project.yml")))
+            {
+                return new Yaml.ProjectYamlProvider(Path.GetDirectoryName(_portfolioPath)).LoadProject(metadataRoot).Project;
+            }
+
+            var candidates = new[] { request?.SourcePath, request?.LocalPath };
             foreach (var root in candidates)
             {
                 if (string.IsNullOrWhiteSpace(root))

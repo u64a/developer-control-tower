@@ -59,6 +59,19 @@ public class OverviewComposerTests
     }
 
     [Fact]
+    public void Compose_CredentialBearingOrigin_ExposesOnlyCleanLinksAndWarns()
+    {
+        var snapshot = MakeSnapshot();
+        snapshot.OriginUrl = "https:/" + "/user:sample@github.com/org/repo.git";
+
+        var overview = OverviewComposer.Compose(MakeProject(), null, null, snapshot, null);
+
+        Assert.Equal("https://github.com/org/repo.git", overview.OriginUrl);
+        Assert.Equal("https://github.com/org/repo", overview.GitHubUrl);
+        Assert.Contains("credentials", overview.StatusLine);
+    }
+
+    [Fact]
     public void Compose_WithMinimalProject_ProducesValidOverview()
     {
         var project = MakeProject();

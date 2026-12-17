@@ -4,7 +4,7 @@ using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
 using ControlTower.Infrastructure.Yaml;
-using YamlDotNet.RepresentationModel;
+using YamlDotNet.Serialization;
 
 namespace ControlTower.Infrastructure.Registration
 {
@@ -106,62 +106,33 @@ namespace ControlTower.Infrastructure.Registration
                 return false; // No in-repo metadata to move.
             }
 
-            CopyDirectory(repoControlTower, Path.Combine(stubRoot, ".controltower"));
-            if (IsWorkingTree(workingRoot))
+            var metadata = ProjectYamlProvider.ReadFolderMetadata(repoYaml);
+            if (metadata == null || string.IsNullOrWhiteSpace(metadata.Id))
             {
-                RemoveUntrustedLaunchSettings(stubYaml);
+                return false;
             }
 
-            return File.Exists(stubYaml);
-        }
+            // Publish only the typed, filtered document, never the original
+            // bytes, even when migration is interrupted or a sidecar fails.
+            metadata.Id = project.Id;
+            metadata.Archive = null;
+            var yaml = new SerializerBuilder()
+                .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
+                .WithQuotingNecessaryStrings()
+                .Build()
+                .Serialize(metadata);
 
-        private static bool IsWorkingTree(string path)
-        {
-            var git = Path.Combine(path, ".git");
-            return Directory.Exists(git) || File.Exists(git);
-        }
-
-        /// <summary>
-        /// The central store is trusted, so metadata that arrived inside a
-        /// repository must not carry its machine-acting launch settings across
-        /// with it. Those keys are dropped from the migrated copy; if that
-        /// cannot be done the copy is removed, and the project keeps loading
-        /// from the in-repo file, where the same settings are already ignored.
-        /// </summary>
-        private static void RemoveUntrustedLaunchSettings(string stubYaml)
-        {
+            CopyDirectory(repoControlTower, Path.GetDirectoryName(stubYaml));
+            var temporaryPath = stubYaml + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var stream = new YamlStream();
-                using (var reader = new StringReader(File.ReadAllText(stubYaml)))
-                {
-                    stream.Load(reader);
-                }
-
-                var removed = false;
-                foreach (var document in stream.Documents)
-                {
-                    if (document.RootNode is YamlMappingNode root &&
-                        root.Children.TryGetValue(new YamlScalarNode("launch"), out var launchNode) &&
-                        launchNode is YamlMappingNode launch)
-                    {
-                        foreach (var key in new[] { "environment", "copilot_autostart", "vscode_maintenance" })
-                        {
-                            removed |= launch.Children.Remove(new YamlScalarNode(key));
-                        }
-                    }
-                }
-
-                if (removed)
-                {
-                    using var writer = new StringWriter();
-                    stream.Save(writer, assignAnchors: false);
-                    File.WriteAllText(stubYaml, writer.ToString());
-                }
+                File.WriteAllText(temporaryPath, yaml);
+                File.Move(temporaryPath, stubYaml);
+                return true;
             }
-            catch
+            finally
             {
-                try { File.Delete(stubYaml); } catch { /* reported as not migrated */ }
+                File.Delete(temporaryPath);
             }
         }
 
@@ -171,6 +142,10 @@ namespace ControlTower.Infrastructure.Registration
 
             foreach (var file in Directory.GetFiles(sourceDir))
             {
+                if (string.Equals(Path.GetFileName(file), "project.yml", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
                 var dest = Path.Combine(destDir, Path.GetFileName(file));
                 File.Copy(file, dest, overwrite: true);
             }

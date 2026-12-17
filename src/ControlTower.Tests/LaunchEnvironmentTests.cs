@@ -353,11 +353,11 @@ launch:
     [InlineData("  github: https://github.com/o/r", "")]
     public void ProjectYaml_ParsesEnvironment(string line, string expected)
     {
-        var dir = Path.Combine(_root, "proj");
+        var dir = Path.Combine(_root, "portfolio-projects", "p1");
         Directory.CreateDirectory(Path.Combine(dir, ".controltower"));
         File.WriteAllText(Path.Combine(dir, ".controltower", "project.yml"), ProjectYaml(line));
 
-        var result = new ProjectYamlProvider().LoadProject(dir);
+        var result = new ProjectYamlProvider(_root).LoadProject(dir);
 
         Assert.Equal(expected, result.Project.Launch.Environment ?? string.Empty);
     }
@@ -380,10 +380,10 @@ launch:
         AllowOverwrite = overwrite
     };
 
-    private static string ReadEnvironment(string yamlPath)
+    private string ReadEnvironment(string yamlPath)
     {
         var dir = Path.GetDirectoryName(Path.GetDirectoryName(yamlPath))!;
-        return new ProjectYamlProvider().LoadProject(dir).Project.Launch.Environment ?? string.Empty;
+        return new ProjectYamlProvider(_root).LoadProject(dir).Project.Launch.Environment ?? string.Empty;
     }
 
     [Fact]

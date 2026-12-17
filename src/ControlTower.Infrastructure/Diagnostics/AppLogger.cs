@@ -16,6 +16,7 @@ namespace ControlTower.Infrastructure.Diagnostics
         // anything trailing common credential prefixes.
         private static readonly (Regex Pattern, string Replacement)[] RedactionPatterns = new[]
         {
+            (new Regex(@"://[^\s/?#]+@", RegexOptions.Compiled), "://[redacted]@"),
             // GitHub-style tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_
             (new Regex(@"gh[pousr]_[A-Za-z0-9]{20,}", RegexOptions.Compiled), "[redacted-gh-token]"),
             (new Regex(@"github_pat_[A-Za-z0-9_]{20,}", RegexOptions.Compiled), "[redacted-gh-pat]"),

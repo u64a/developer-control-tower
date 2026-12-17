@@ -86,6 +86,8 @@ namespace ControlTower.Infrastructure.Cache
             }
 
             var snapshot = new RepoSnapshot();
+            var originWasRedacted = false;
+            var cleanLegacyOrigin = false;
             var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var corruptFields = new List<string>();
 
@@ -194,6 +196,14 @@ namespace ControlTower.Infrastructure.Cache
                 else if (key == "OriginUrl")
                 {
                     snapshot.OriginUrl = value;
+                    cleanLegacyOrigin |= snapshot.OriginHasCredentials || snapshot.OriginUrl != value.Trim();
+                }
+                else if (key == "OriginHasCredentials")
+                {
+                    if (!TryParseBool(value, out originWasRedacted))
+                    {
+                        corruptFields.Add(key);
+                    }
                 }
             }
 
@@ -228,6 +238,20 @@ namespace ControlTower.Infrastructure.Cache
                 return null;
             }
 
+            snapshot.OriginHasCredentials |= originWasRedacted;
+            if (cleanLegacyOrigin)
+            {
+                try
+                {
+                    Save(projectId, snapshot);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    collected.Add(new ValidationIssue(IssueSeverity.Warning, "cache/redaction",
+                        "Could not remove a sensitive origin from the legacy snapshot on disk."));
+                }
+            }
+
             return snapshot;
         }
 
@@ -251,6 +275,10 @@ namespace ControlTower.Infrastructure.Cache
             lines.Add("LastCommitUtc=" + (snapshot.LastCommitUtc.HasValue ? snapshot.LastCommitUtc.Value.ToString("o", CultureInfo.InvariantCulture) : string.Empty));
             lines.Add("StatusMessage=" + (snapshot.StatusMessage ?? string.Empty));
             lines.Add("OriginUrl=" + (snapshot.OriginUrl ?? string.Empty));
+            if (snapshot.OriginHasCredentials)
+            {
+                lines.Add("OriginHasCredentials=true");
+            }
 
             File.WriteAllLines(GetPath(projectId), lines.ToArray());
         }

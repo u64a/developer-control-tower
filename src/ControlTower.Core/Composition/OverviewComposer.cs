@@ -427,6 +427,11 @@ namespace ControlTower.Core.Composition
                 return snapshot.StatusMessage;
             }
 
+            if (snapshot?.OriginHasCredentials == true)
+            {
+                return "Git origin contains credentials. Remove them from the remote URL.";
+            }
+
             if (snapshot != null && snapshot.IsDirty)
             {
                 return "Working tree has uncommitted changes";

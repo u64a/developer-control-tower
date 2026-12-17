@@ -173,6 +173,19 @@ public class GitRepoScannerSshTests
     }
 
     [Fact]
+    public void ScanSsh_RemovesCredentialsBeforeReturningOrigin()
+    {
+        var fake = HealthySshService(originResult: SshResult.Ok("https:/" + "/user:sample@example.org/org/repo.git"));
+        var store = PosixStore("/srv/repos");
+        var scanner = BuildScanner(fake, store);
+
+        var snapshot = scanner.Scan($"{store.User}@{store.Host}:/srv/repos/tracked-project");
+
+        Assert.Equal("https://example.org/org/repo.git", snapshot.OriginUrl);
+        Assert.True(snapshot.OriginHasCredentials);
+    }
+
+    [Fact]
     public void ScanSsh_RequiredBranchProbeFailure_ReturnsUnavailable()
     {
         var fake = new CapturingSshService(

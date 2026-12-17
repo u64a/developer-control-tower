@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
+using ControlTower.Core.UseCases;
 using ControlTower.Core.Validation;
 using ControlTower.Infrastructure.Yaml.Dto;
 using YamlDotNet.Serialization;
@@ -11,6 +13,16 @@ namespace ControlTower.Infrastructure.Yaml
 {
     public sealed class ProjectYamlProvider : IProjectProvider
     {
+        private readonly string _managedRoot;
+
+        public ProjectYamlProvider(string configRoot = null)
+        {
+            if (!string.IsNullOrWhiteSpace(configRoot))
+            {
+                _managedRoot = Path.GetFullPath(Path.Combine(configRoot, ProjectMetadataLocator.ManagedProjectsFolder));
+            }
+        }
+
         public ProjectLoadResult LoadProject(string projectRootPath)
         {
             return LoadProject(projectRootPath, projectRootPath);
@@ -21,6 +33,9 @@ namespace ControlTower.Infrastructure.Yaml
             var result = new ProjectLoadResult();
             var project = result.Project;
             var metadataPath = Path.Combine(metadataRootPath, ".controltower", "project.yml");
+            var central = _managedRoot != null && string.Equals(
+                Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(metadataRootPath))),
+                _managedRoot, StringComparison.OrdinalIgnoreCase);
 
             // Robustness/transition: if the central stub has no metadata yet
             // (never migrated, or a migration that failed for this project),
@@ -32,14 +47,10 @@ namespace ControlTower.Infrastructure.Yaml
                 if (File.Exists(legacyPath))
                 {
                     metadataPath = legacyPath;
+                    central = false;
                 }
             }
 
-            // Metadata that sits inside a working tree can arrive with a clone,
-            // so the settings that act on the machine rather than on this
-            // project are not taken at face value below. The central store is
-            // not a working tree, so its copy stays trusted.
-            var metadataIsInRepo = IsInside(workingRootPath, metadataPath) && IsWorkingTree(workingRootPath);
             project.ProjectRootPath = workingRootPath;
             project.MetadataPath = metadataPath;
             project.Locations.LocalPath = workingRootPath;
@@ -56,13 +67,7 @@ namespace ControlTower.Infrastructure.Yaml
             ProjectYamlDto dto = null;
             try
             {
-                var yaml = File.ReadAllText(metadataPath);
-                var deserializer = new DeserializerBuilder()
-                    .WithNamingConvention(UnderscoredNamingConvention.Instance)
-                    .IgnoreUnmatchedProperties()
-                    .Build();
-
-                dto = deserializer.Deserialize<ProjectYamlDto>(yaml);
+                dto = central ? ReadMetadata(metadataPath) : ReadFolderMetadata(metadataPath, result.Issues);
             }
             catch (Exception ex)
             {
@@ -157,35 +162,10 @@ namespace ControlTower.Infrastructure.Yaml
                     var environmentId = LaunchEnvironmentCatalog.Normalize(dto.Launch.Environment);
                     if (LaunchEnvironmentCatalog.IsValidId(environmentId))
                     {
-                        if (metadataIsInRepo)
-                        {
-                            // Which command opens a project is the user's
-                            // choice, so a copy that can arrive with a clone
-                            // does not get to make it.
-                            result.Issues.Add(new ValidationIssue(
-                                IssueSeverity.Warning,
-                                "project/launch-environment/untrusted",
-                                "launch.environment was ignored because it comes from the repository; choose the launch environment in the app instead."));
-                        }
-                        else
-                        {
-                            project.Launch.Environment = environmentId;
-                        }
+                        project.Launch.Environment = environmentId;
                     }
 
-                    if (dto.Launch.CopilotAutostart != null && metadataIsInRepo)
-                    {
-                        // Autostart runs a CLI on this machine, optionally with
-                        // confirmation prompts disabled and a named agent. A
-                        // project.yml that ships inside the repository can
-                        // arrive from a clone, so none of it is honoured;
-                        // turning autostart on stays an explicit user action.
-                        result.Issues.Add(new ValidationIssue(
-                            IssueSeverity.Warning,
-                            "project/copilot-autostart/untrusted",
-                            "launch.copilot_autostart was ignored because it comes from the repository; configure Copilot autostart in the app instead."));
-                    }
-                    else if (dto.Launch.CopilotAutostart != null)
+                    if (dto.Launch.CopilotAutostart != null)
                     {
                         var autostart = dto.Launch.CopilotAutostart;
 
@@ -229,21 +209,11 @@ namespace ControlTower.Infrastructure.Yaml
 
                     if (dto.Launch.VsCodeMaintenance != null)
                     {
-                        if (metadataIsInRepo)
+                        project.Launch.VsCodeMaintenance = new VsCodeMaintenance
                         {
-                            result.Issues.Add(new ValidationIssue(
-                                IssueSeverity.Warning,
-                                "project/vscode-maintenance/untrusted",
-                                "launch.vscode_maintenance was ignored because it comes from the repository; machine updates require centrally stored project metadata."));
-                        }
-                        else
-                        {
-                            project.Launch.VsCodeMaintenance = new VsCodeMaintenance
-                            {
-                                UpdateVsCode = dto.Launch.VsCodeMaintenance.UpdateVsCode,
-                                UpdateExtensions = dto.Launch.VsCodeMaintenance.UpdateExtensions
-                            };
-                        }
+                            UpdateVsCode = dto.Launch.VsCodeMaintenance.UpdateVsCode,
+                            UpdateExtensions = dto.Launch.VsCodeMaintenance.UpdateExtensions
+                        };
                     }
                 }
 
@@ -337,46 +307,57 @@ namespace ControlTower.Infrastructure.Yaml
             return result;
         }
 
-        /// <summary>
-        /// Whether <paramref name="path"/> sits inside <paramref name="root"/>.
-        /// Used to tell metadata this tool owns from a copy that travelled with
-        /// a clone.
-        /// </summary>
-        private static bool IsInside(string root, string path)
+        private static ProjectYamlDto ReadMetadata(string path)
         {
-            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(path))
-            {
-                return false;
-            }
-
-            try
-            {
-                var full = Path.GetFullPath(path);
-                var basePath = Path.GetFullPath(root)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                return full.StartsWith(basePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-            }
-            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
-            {
-                // An unusable path cannot be shown to be tool-owned.
-                return true;
-            }
+            return new DeserializerBuilder()
+                .WithNamingConvention(UnderscoredNamingConvention.Instance)
+                .IgnoreUnmatchedProperties()
+                .Build()
+                .Deserialize<ProjectYamlDto>(File.ReadAllText(path));
         }
 
-        /// <summary>
-        /// Whether <paramref name="path"/> is a Git working tree. A worktree or
-        /// submodule carries a <c>.git</c> file rather than a directory, so both
-        /// are checked.
-        /// </summary>
-        private static bool IsWorkingTree(string path)
+        // Registration, legacy fallback and migration must import the same
+        // subset, regardless of Git layout or how the YAML keys were spelled.
+        internal static ProjectYamlDto ReadFolderMetadata(string path, IList<ValidationIssue> issues = null)
         {
-            if (string.IsNullOrWhiteSpace(path))
+            var source = ReadMetadata(path);
+            if (source == null) return null;
+
+            var launch = source.Launch;
+            if (!string.IsNullOrWhiteSpace(launch?.Environment))
             {
-                return false;
+                issues?.Add(new ValidationIssue(IssueSeverity.Warning, "project/launch-environment/untrusted",
+                    "Ignored launch.environment from the project folder. Choose the launch environment in the app."));
+            }
+            if (launch?.CopilotAutostart != null)
+            {
+                issues?.Add(new ValidationIssue(IssueSeverity.Warning, "project/copilot-autostart/untrusted",
+                    "Ignored launch.copilot_autostart from the project folder. Configure Copilot autostart in the app."));
+            }
+            if (launch?.VsCodeMaintenance != null)
+            {
+                issues?.Add(new ValidationIssue(IssueSeverity.Warning, "project/vscode-maintenance/untrusted",
+                    "Ignored launch.vscode_maintenance from the project folder. Configure editor updates in the app."));
             }
 
-            var git = Path.Combine(path, ".git");
-            return Directory.Exists(git) || File.Exists(git);
+            return new ProjectYamlDto
+            {
+                Kind = source.Kind,
+                SchemaVersion = source.SchemaVersion,
+                Id = source.Id,
+                DisplayName = source.DisplayName,
+                Summary = source.Summary,
+                LifecycleState = source.LifecycleState,
+                Planning = source.Planning,
+                Archive = source.Archive,
+                Docs = source.Docs,
+                ExternalRefs = source.ExternalRefs,
+                Launch = launch == null ? null : new LaunchDto
+                {
+                    GitHub = UrlSanitizer.HasCredentials(launch.GitHub) ? null : launch.GitHub,
+                    Ado = UrlSanitizer.HasCredentials(launch.Ado) ? null : launch.Ado
+                }
+            };
         }
     }
 }

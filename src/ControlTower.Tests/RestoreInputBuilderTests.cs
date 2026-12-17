@@ -73,10 +73,11 @@ public class RestoreInputBuilderTests : IDisposable
 
         var linked = AddLocalProject("linked", cachedRemoteUrl: "");
         WriteMetadata("linked", localPath: linked, remoteUrl: "", gitHub: "https://github.com/org/linked");
-        _snapshots.Snapshots["linked"] = new RepoSnapshot { OriginUrl = "No remote configured" };
+        _snapshots.Snapshots["linked"] = new RepoSnapshot { OriginUrl = "https:/" + "/user:sample@example.org/linked.git" };
 
         var unknown = AddLocalProject("unknown", cachedRemoteUrl: "");
         WriteMetadata("unknown", localPath: unknown, remoteUrl: "");
+        _snapshots.Snapshots["unknown"] = new RepoSnapshot { OriginUrl = "No remote configured" };
 
         var inputs = NewBuilder().Build().ToDictionary(i => i.ProjectId);
 
@@ -130,7 +131,7 @@ public class RestoreInputBuilderTests : IDisposable
 
     private RestoreInputBuilder NewBuilder() => new(
         new FakePortfolioProvider(_portfolio),
-        new ProjectYamlProvider(),
+        new ProjectYamlProvider(_configRoot),
         new NoStores(),
         new ProjectMetadataLocator(_configRoot),
         _snapshots);

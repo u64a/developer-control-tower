@@ -274,7 +274,7 @@ namespace ControlTower.Core.UseCases
                     if (!string.IsNullOrWhiteSpace(projectRef.RemoteUrl)) continue;
 
                     var snapshot = _snapshotStore.Load(projectRef.Id);
-                    if (snapshot == null || !snapshot.IsAvailable) continue;
+                    if (snapshot == null || !snapshot.IsAvailable || snapshot.OriginHasCredentials) continue;
 
                     var origin = (snapshot.OriginUrl ?? string.Empty).Trim();
                     if (!RestoreInputBuilder.LooksLikeCloneUrl(origin) || UrlSanitizer.HasCredentials(origin)) continue;

@@ -219,7 +219,7 @@ public sealed class VsCodeMaintenanceTests : IDisposable
         request.CopilotAutostart = new() { Enabled = true };
         Assert.True(service.RegisterProject(request).Success);
         var metadataRoot = Path.Combine(_root, "portfolio-projects", request.ProjectId);
-        var loaded = new ProjectYamlProvider().LoadProject(_root, metadataRoot).Project;
+        var loaded = new ProjectYamlProvider(_root).LoadProject(_root, metadataRoot).Project;
         Assert.True(loaded.Launch.VsCodeMaintenance.UpdateVsCode);
         Assert.True(loaded.Launch.VsCodeMaintenance.UpdateExtensions);
         Assert.True(loaded.Launch.CopilotAutostart.Enabled);

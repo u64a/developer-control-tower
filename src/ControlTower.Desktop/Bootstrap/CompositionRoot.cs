@@ -154,9 +154,9 @@ namespace ControlTower.Desktop.Bootstrap
                 storeProvider, registrationService, SshService, CredentialStore);
 
             var portfolioProvider = new PortfolioYamlProvider(PortfolioPath, storeProvider);
-            var projectProvider = new ProjectYamlProvider();
-            var metadataLocator = new ProjectMetadataLocator(
-                Path.GetDirectoryName(PortfolioPath) ?? string.Empty);
+            var configRoot = Path.GetDirectoryName(PortfolioPath) ?? string.Empty;
+            var projectProvider = new ProjectYamlProvider(configRoot);
+            var metadataLocator = new ProjectMetadataLocator(configRoot);
             Func<ArchiveWorkingSourceInventory> archiveWorkingSourceInventoryProvider =
                 () => BuildArchiveWorkingSourceInventory(
                     portfolioProvider,

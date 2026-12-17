@@ -42,7 +42,28 @@ namespace ControlTower.Core.Models
 
         public string StatusMessage { get; set; }
 
-        public string OriginUrl { get; set; }
+        // Local scans, SSH scans and legacy cache reads share this boundary.
+        // A stripped URL is safe to display but not a verified restore source.
+        public string OriginUrl
+        {
+            get;
+            set
+            {
+                var origin = (value ?? string.Empty).Trim();
+                if (origin.Contains('\r') || origin.Contains('\n') ||
+                    (origin.Contains("://") && !Uri.TryCreate(origin, UriKind.Absolute, out _)))
+                {
+                    field = string.Empty;
+                    OriginHasCredentials = false;
+                    return;
+                }
+
+                OriginHasCredentials = UrlSanitizer.HasCredentials(origin);
+                field = OriginHasCredentials ? UrlSanitizer.StripCredentials(origin) : origin;
+            }
+        }
+
+        public bool OriginHasCredentials { get; set; }
     }
 
     public sealed class ProjectOverview

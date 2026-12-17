@@ -105,7 +105,7 @@ namespace ControlTower.Core.UseCases
                 var (remoteUrl, source) = PickRemoteUrl(
                     (cached, RestoreUrlSource.PortfolioCache),
                     (project?.Locations?.RemoteUrl, RestoreUrlSource.ProjectMetadata),
-                    (snapshot?.OriginUrl, RestoreUrlSource.LastScan),
+                    (snapshot?.OriginHasCredentials == true ? null : snapshot?.OriginUrl, RestoreUrlSource.LastScan),
                     (project?.Launch?.GitHub, RestoreUrlSource.LaunchLink),
                     (project?.Launch?.Ado, RestoreUrlSource.LaunchLink));
 
