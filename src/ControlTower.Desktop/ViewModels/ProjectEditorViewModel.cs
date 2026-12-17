@@ -9,11 +9,13 @@ namespace ControlTower.Desktop.ViewModels
     public sealed class ProjectEditorViewModel
     {
         private readonly IProjectCreationService _service;
+        private readonly string _projectId;
 
         public ProjectEditorViewModel(IProjectCreationService service, IReadOnlyList<RepoStore> stores,
             ProjectCreationRequest existing, string sshTargetHint)
         {
             _service = service;
+            _projectId = existing?.ProjectId ?? string.Empty;
             Stores = stores ?? Array.Empty<RepoStore>();
             if (!string.IsNullOrWhiteSpace(existing?.StoreId))
             {
@@ -53,6 +55,15 @@ namespace ControlTower.Desktop.ViewModels
             IsSaving = true;
             try
             {
+                request.ProjectId = _projectId;
+                request.DisplayName = request.DisplayName.Trim();
+                request.Summary = request.Summary.Trim();
+                if (string.IsNullOrWhiteSpace(request.LifecycleState)) request.LifecycleState = "active";
+                request.Folder = request.Folder.Trim();
+                request.GitHubUrl = request.GitHubUrl.Trim();
+                request.AdoUrl = request.AdoUrl.Trim();
+                request.Group = request.Group.Trim();
+                request.AdoptExisting = true;
                 return await Task.Run(() => _service.CreateProject(request));
             }
             catch (Exception ex)

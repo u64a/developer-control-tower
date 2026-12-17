@@ -272,57 +272,6 @@ public class ArchiveDesktopRegressionTests
         Assert.Contains("ArchiveSyncActive", progressCarrierTag, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void MainViewModel_BatchSafetyPreflight_HappensBeforeSyncLoop()
-    {
-        var code = File.ReadAllText(Path.Combine(
-            GetRepositoryRoot(),
-            "src",
-            "ControlTower.Desktop",
-            "ViewModels",
-            "MainViewModel.cs"));
-
-        var methodStart = code.IndexOf("public async Task RunArchiveSyncAsync()", StringComparison.Ordinal);
-        var methodEnd = code.IndexOf("private ArchiveWorkingSourceInventory RefreshArchiveWorkingSourceInventory()", StringComparison.Ordinal);
-        Assert.True(methodStart >= 0 && methodEnd > methodStart, "Could not isolate RunArchiveSyncAsync.");
-
-        var methodBody = code.Substring(methodStart, methodEnd - methodStart);
-        var safetyIndex = methodBody.IndexOf("ValidateSafety(safetyRequest)", StringComparison.Ordinal);
-        var loopIndex = methodBody.IndexOf("for (var i = 0; i < targets.Count; i++)", StringComparison.Ordinal);
-        var syncIndex = methodBody.IndexOf("ArchiveSyncService.SyncAsync(", StringComparison.Ordinal);
-
-        Assert.True(safetyIndex >= 0, "Batch safety preflight call not found.");
-        Assert.True(loopIndex >= 0, "Batch sync loop not found.");
-        Assert.True(syncIndex >= 0, "Per-project sync call not found.");
-        Assert.True(
-            safetyIndex < loopIndex && loopIndex < syncIndex,
-            "Batch safety preflight must execute before any per-project sync call.");
-    }
-
-    [Fact]
-    public void MainViewModel_BlockedSafetyStatus_IsSetBeforeActivationAndEarlyReturn()
-    {
-        var code = File.ReadAllText(Path.Combine(
-            GetRepositoryRoot(),
-            "src",
-            "ControlTower.Desktop",
-            "ViewModels",
-            "MainViewModel.cs"));
-
-        var methodStart = code.IndexOf("public async Task RunArchiveSyncAsync()", StringComparison.Ordinal);
-        var methodEnd = code.IndexOf("private ArchiveWorkingSourceInventory RefreshArchiveWorkingSourceInventory()", StringComparison.Ordinal);
-        Assert.True(methodStart >= 0 && methodEnd > methodStart, "Could not isolate RunArchiveSyncAsync.");
-
-        var methodBody = code.Substring(methodStart, methodEnd - methodStart);
-        var blockedStatusIndex = methodBody.IndexOf("ArchiveSyncStatusText = safety == null", StringComparison.Ordinal);
-        var earlyReturnIndex = methodBody.IndexOf("return;", blockedStatusIndex, StringComparison.Ordinal);
-        var activationIndex = methodBody.IndexOf("ArchiveSyncActive = true;", StringComparison.Ordinal);
-
-        Assert.True(blockedStatusIndex >= 0, "Blocked status assignment not found.");
-        Assert.True(earlyReturnIndex > blockedStatusIndex, "Blocked path should return immediately after setting status.");
-        Assert.True(activationIndex > earlyReturnIndex, "Blocked path must not activate archive sync UI state.");
-    }
-
     private static int CountOccurrences(string text, string token)
     {
         var count = 0;

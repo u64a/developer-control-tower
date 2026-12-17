@@ -26,16 +26,26 @@ public sealed class ProjectEditorViewModelTests
         {
             using var release = new ManualResetEventSlim();
             var service = new Creation { Release = release };
-            var request = new ProjectCreationRequest { StoreId = "Remote", ProjectId = "example" };
+            var existing = new ProjectCreationRequest { StoreId = "Remote", ProjectId = "example" };
             var editor = new ProjectEditorViewModel(service,
-                [new RepoStore { Id = "local" }, new RepoStore { Id = "remote" }], request, "");
+                [new RepoStore { Id = "local" }, new RepoStore { Id = "remote" }], existing, "");
             Assert.Equal(1, editor.InitialStoreIndex);
+            var request = new ProjectCreationRequest
+            {
+                StoreId = editor.Stores[editor.InitialStoreIndex].Id, DisplayName = " Renamed ",
+                LifecycleState = "", Folder = " repo ", Group = " team "
+            };
             var save = editor.SaveAsync(request);
             Assert.True(editor.IsSaving);
             Assert.False((await editor.SaveAsync(request)).Success);
             release.Set();
             var failed = await save;
             Assert.Contains("unavailable", failed.Message);
+            Assert.Equal("Renamed", request.DisplayName);
+            Assert.Equal("active", request.LifecycleState);
+            Assert.Equal("remote", request.StoreId);
+            Assert.Equal("repo", request.Folder);
+            Assert.Equal("team", request.Group);
             Assert.False(editor.IsSaving);
             Assert.NotEqual(Environment.CurrentManagedThreadId, service.Worker);
             Assert.Equal("example", (await editor.SaveAsync(request)).ProjectId);

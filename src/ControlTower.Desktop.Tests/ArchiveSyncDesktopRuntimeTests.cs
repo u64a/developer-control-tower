@@ -19,6 +19,29 @@ namespace ControlTower.Desktop.Tests;
 
 public sealed class ArchiveSyncDesktopRuntimeTests
 {
+    [Fact]
+    public void ArchiveRows_FilterAndSortPreserveSelectionAndCheckedItems()
+    {
+        var first = CreateArchiveProject("alpha", "", "Needs sync");
+        var second = CreateArchiveProject("beta", "", "Needs sync");
+        first.Risk = ProjectRisk.Healthy;
+        second.Risk = ProjectRisk.Unavailable;
+        var vm = new MainViewModel(null!, null, null, null);
+        SeedProjects(vm, [first, second]);
+        vm.SelectedRow = vm.Projects[1];
+        vm.SelectedSortMode = ProjectSortModes.NeedsAttention;
+        Assert.Same(second, vm.SelectedRow.Project);
+        Assert.Same(second, vm.Projects[0].Project);
+        vm.Projects[1].IsSelected = true;
+        vm.ShowAttentionOnly = true;
+        Assert.Same(second, Assert.Single(vm.Projects).Project);
+        vm.ShowAttentionOnly = false;
+        Assert.True(vm.Projects[1].IsSelected);
+        vm.SearchText = "no matching project";
+        Assert.Empty(vm.Projects);
+        Assert.Null(vm.SelectedProject);
+    }
+
     [Theory]
     [InlineData("equal")]
     [InlineData("root-contains-source")]

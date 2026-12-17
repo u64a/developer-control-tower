@@ -187,27 +187,16 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var folder = (FolderNameTextBox.Text ?? string.Empty).Trim();
-            var lifecycleItem = LifecycleComboBox.SelectedItem as ComboBoxItem;
-
-            var lifecycle = lifecycleItem?.Content?.ToString();
-            if (string.IsNullOrWhiteSpace(lifecycle))
-            {
-                lifecycle = "active";
-            }
-
             var request = new ProjectCreationRequest
             {
-                ProjectId = CreationRequest?.ProjectId ?? string.Empty,
-                DisplayName = displayName,
-                Summary = (SummaryTextBox.Text ?? string.Empty).Trim(),
-                LifecycleState = lifecycle,
                 StoreId = store.Id,
-                Folder = folder,
-                GitHubUrl = (GitHubUrlTextBox.Text ?? string.Empty).Trim(),
-                AdoUrl = (AdoUrlTextBox.Text ?? string.Empty).Trim(),
-                Group = (GroupComboBox.Text ?? string.Empty).Trim(),
-                AdoptExisting = true
+                DisplayName = displayName,
+                Summary = SummaryTextBox.Text,
+                LifecycleState = (LifecycleComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString(),
+                Folder = FolderNameTextBox.Text,
+                GitHubUrl = GitHubUrlTextBox.Text,
+                AdoUrl = AdoUrlTextBox.Text,
+                Group = GroupComboBox.Text
             };
 
             StatusText.Text = store.IsSsh

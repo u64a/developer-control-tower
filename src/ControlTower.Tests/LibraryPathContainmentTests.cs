@@ -1,4 +1,5 @@
 using ControlTower.Core.Models;
+using ControlTower.Infrastructure.Configuration;
 using ControlTower.Infrastructure.Library;
 using ControlTower.Infrastructure.Ssh;
 
@@ -6,6 +7,24 @@ namespace ControlTower.Tests;
 
 public class LibraryPathContainmentTests
 {
+    [Fact]
+    public void MissingSshStore_BlocksBothPreviewDirectionsWithoutConnecting()
+    {
+        var service = new SshAssetTransferService(new StoreProvider([]), null!,
+            new SshNetClientFactory(hostKeyPolicy: null));
+        var asset = new LibraryAsset { Id = "example" };
+        var type = new AssetType { Layout = AssetLayout.Folder };
+        const string remote = "user@unconfigured.invalid:/repo";
+        var push = service.PreparePush(asset, type, "", remote);
+        var pull = service.PreparePull(asset, type, "", remote);
+        foreach (var preview in new[] { push, pull })
+        {
+            Assert.Empty(preview.Changes);
+            Assert.Contains("No SSH store configured", Assert.Single(preview.Warnings));
+            Assert.False(service.ApplyPush(preview).Success);
+        }
+    }
+
     [Fact]
     public void ResolveRemoteTarget_PosixParentEscapeIsRejected()
     {
