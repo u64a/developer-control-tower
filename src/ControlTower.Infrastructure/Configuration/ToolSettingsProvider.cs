@@ -283,186 +283,11 @@ namespace ControlTower.Infrastructure.Configuration
 
                 var dto = deserializer.Deserialize<SettingsYamlDto>(yaml);
 
-                if (dto?.Tooling != null)
-                {
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.VsCodeCommand))
-                    {
-                        settings.VsCodeCommand = dto.Tooling.VsCodeCommand;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.GitCommand))
-                    {
-                        settings.GitCommand = dto.Tooling.GitCommand;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.SshCommand))
-                    {
-                        settings.SshCommand = dto.Tooling.SshCommand;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.TerminalCommand))
-                    {
-                        settings.TerminalCommand = dto.Tooling.TerminalCommand;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.PowerShellCommand))
-                    {
-                        settings.PowerShellCommand = dto.Tooling.PowerShellCommand;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Tooling.SshConfigPath))
-                    {
-                        if (IsAllowedConfiguredPath(dto.Tooling.SshConfigPath))
-                        {
-                            settings.SshConfigPath = dto.Tooling.SshConfigPath;
-                        }
-                        else
-                        {
-                            settings.Issues.Add(new ValidationIssue(
-                                IssueSeverity.Warning,
-                                "settings/path/outside-allowed-roots",
-                                $"Ignored ssh_config_path '{dto.Tooling.SshConfigPath}' — outside allowed user-local roots."));
-                        }
-                    }
-                }
-
-                if (dto?.Security != null)
-                {
-                    if (dto.Security.AllowHttpLinks.HasValue)
-                    {
-                        settings.AllowHttpLinks = dto.Security.AllowHttpLinks.Value;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Security.GitHubCredentialTarget))
-                    {
-                        settings.GitHubCredentialTarget = dto.Security.GitHubCredentialTarget;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(dto.Security.AdoCredentialTarget))
-                    {
-                        settings.AdoCredentialTarget = dto.Security.AdoCredentialTarget;
-                    }
-                }
-
-                if (dto?.Library != null && !string.IsNullOrWhiteSpace(dto.Library.Path))
-                {
-                    if (IsAllowedConfiguredPath(dto.Library.Path))
-                    {
-                        settings.LibraryPath = dto.Library.Path;
-                    }
-                    else
-                    {
-                        settings.Issues.Add(new ValidationIssue(
-                            IssueSeverity.Warning,
-                            "settings/path/outside-allowed-roots",
-                            $"Ignored library path '{dto.Library.Path}' — outside allowed user-local roots."));
-                    }
-                }
-
-                if (dto?.Archive != null && !string.IsNullOrWhiteSpace(dto.Archive.StorageRoot))
-                {
-                    var configuredArchiveRoot = dto.Archive.StorageRoot.Trim();
-                    settings.ConfiguredArchiveStorageRootPath = configuredArchiveRoot;
-                    if (ArchiveStorageRootResolver.TryResolve(dto.Archive.StorageRoot, out var archiveRoot))
-                    {
-                        if (settings.ArchiveStorageRootIsValid)
-                        {
-                            settings.ConfiguredArchiveStorageRootPath = archiveRoot;
-                        }
-                    }
-                    else
-                    {
-                        settings.ArchiveStorageRootIsValid = false;
-                        settings.Issues.Add(new ValidationIssue(
-                            IssueSeverity.Error,
-                            "settings/archive/storage-root-invalid",
-                            $"Archive storage_root in '{Path.GetFileName(filePath)}' is invalid or unsafe. Archive syncing is disabled until it is corrected."));
-                    }
-                }
-
-                if (dto?.Updates != null)
-                {
-                    var current = settings.UpdateOptions ?? UpdateOptions.Defaults();
-                    var branch = string.IsNullOrWhiteSpace(dto.Updates.Branch) ? current.Branch : dto.Updates.Branch.Trim();
-                    var autoCheck = dto.Updates.AutoCheckOnLaunch ?? current.AutoCheckOnLaunch;
-                    var repoRootOverride = dto.Updates.RepoRootOverride ?? current.RepoRootOverride ?? string.Empty;
-                    settings.UpdateOptions = new UpdateOptions(branch, autoCheck, repoRootOverride);
-                }
-
-                if (dto?.Launch != null)
-                {
-                    if (!string.IsNullOrWhiteSpace(dto.Launch.DefaultEnvironment))
-                    {
-                        settings.DefaultLaunchEnvironment = LaunchEnvironmentCatalog.Normalize(dto.Launch.DefaultEnvironment);
-                    }
-
-                    if (dto.Launch.Environments != null)
-                    {
-                        foreach (var kvp in dto.Launch.Environments)
-                        {
-                            var id = LaunchEnvironmentCatalog.Normalize(kvp.Key);
-                            if (id.Length == 0)
-                            {
-                                continue;
-                            }
-
-                            var incoming = kvp.Value ?? new LaunchEnvironmentDto();
-                            if (!settings.LaunchEnvironmentOverrides.TryGetValue(id, out var merged))
-                            {
-                                merged = new LaunchEnvironmentOverride();
-                                settings.LaunchEnvironmentOverrides[id] = merged;
-                            }
-
-                            merged.Name = incoming.Name ?? merged.Name;
-                            merged.Type = incoming.Type ?? merged.Type;
-                            merged.Command = incoming.Command ?? merged.Command;
-                            merged.Args = incoming.Args ?? merged.Args;
-                            merged.RemoteCommand = incoming.RemoteCommand ?? merged.RemoteCommand;
-                            merged.Icon = incoming.Icon ?? merged.Icon;
-                            merged.CopilotCompatible = incoming.CopilotCompatible ?? merged.CopilotCompatible;
-                        }
-                    }
-                }
-
-                if (dto?.Stores != null)
-                {
-                    foreach (var kvp in dto.Stores)
-                    {
-                        if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value == null)
-                        {
-                            continue;
-                        }
-
-                        var storeType = kvp.Value.Type ?? "local";
-                        if (!string.Equals(storeType, "local", StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(storeType, "ssh", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        var existing = settings.Stores.FindIndex(
-                            s => string.Equals(s.Id, kvp.Key, StringComparison.OrdinalIgnoreCase));
-                        var store = new RepoStore
-                        {
-                            Id = kvp.Key,
-                            Type = storeType,
-                            Root = kvp.Value.Root ?? string.Empty,
-                            Host = kvp.Value.Host ?? string.Empty,
-                            User = kvp.Value.User ?? string.Empty,
-                            CredentialTarget = kvp.Value.CredentialTarget ?? string.Empty,
-                            Port = kvp.Value.Port
-                        };
-
-                        if (existing >= 0)
-                        {
-                            settings.Stores[existing] = store;
-                        }
-                        else
-                        {
-                            settings.Stores.Add(store);
-                        }
-                    }
-                }
+                ApplyToolsAndSecurity(settings, dto);
+                ApplyStorage(settings, dto, filePath);
+                ApplyUpdates(settings, dto);
+                ApplyLaunchEnvironments(settings, dto);
+                ApplyStores(settings, dto);
             }
             catch (Exception)
             {
@@ -474,6 +299,202 @@ namespace ControlTower.Infrastructure.Configuration
             }
 
             settings.SettingsSource = filePath;
+        }
+
+        private static void ApplyToolsAndSecurity(ToolSettings settings, SettingsYamlDto dto)
+        {
+            if (dto?.Tooling != null)
+            {
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.VsCodeCommand))
+                {
+                    settings.VsCodeCommand = dto.Tooling.VsCodeCommand;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.GitCommand))
+                {
+                    settings.GitCommand = dto.Tooling.GitCommand;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.SshCommand))
+                {
+                    settings.SshCommand = dto.Tooling.SshCommand;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.TerminalCommand))
+                {
+                    settings.TerminalCommand = dto.Tooling.TerminalCommand;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.PowerShellCommand))
+                {
+                    settings.PowerShellCommand = dto.Tooling.PowerShellCommand;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Tooling.SshConfigPath))
+                {
+                    if (IsAllowedConfiguredPath(dto.Tooling.SshConfigPath))
+                    {
+                        settings.SshConfigPath = dto.Tooling.SshConfigPath;
+                    }
+                    else
+                    {
+                        settings.Issues.Add(new ValidationIssue(
+                            IssueSeverity.Warning,
+                            "settings/path/outside-allowed-roots",
+                            $"Ignored ssh_config_path '{dto.Tooling.SshConfigPath}' — outside allowed user-local roots."));
+                    }
+                }
+            }
+
+            if (dto?.Security != null)
+            {
+                if (dto.Security.AllowHttpLinks.HasValue)
+                {
+                    settings.AllowHttpLinks = dto.Security.AllowHttpLinks.Value;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Security.GitHubCredentialTarget))
+                {
+                    settings.GitHubCredentialTarget = dto.Security.GitHubCredentialTarget;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dto.Security.AdoCredentialTarget))
+                {
+                    settings.AdoCredentialTarget = dto.Security.AdoCredentialTarget;
+                }
+            }
+        }
+
+        private static void ApplyStorage(ToolSettings settings, SettingsYamlDto dto, string filePath)
+        {
+            if (dto?.Library != null && !string.IsNullOrWhiteSpace(dto.Library.Path))
+            {
+                if (IsAllowedConfiguredPath(dto.Library.Path))
+                {
+                    settings.LibraryPath = dto.Library.Path;
+                }
+                else
+                {
+                    settings.Issues.Add(new ValidationIssue(
+                        IssueSeverity.Warning,
+                        "settings/path/outside-allowed-roots",
+                        $"Ignored library path '{dto.Library.Path}' — outside allowed user-local roots."));
+                }
+            }
+
+            if (dto?.Archive != null && !string.IsNullOrWhiteSpace(dto.Archive.StorageRoot))
+            {
+                var configuredArchiveRoot = dto.Archive.StorageRoot.Trim();
+                settings.ConfiguredArchiveStorageRootPath = configuredArchiveRoot;
+                if (ArchiveStorageRootResolver.TryResolve(dto.Archive.StorageRoot, out var archiveRoot))
+                {
+                    if (settings.ArchiveStorageRootIsValid)
+                    {
+                        settings.ConfiguredArchiveStorageRootPath = archiveRoot;
+                    }
+                }
+                else
+                {
+                    settings.ArchiveStorageRootIsValid = false;
+                    settings.Issues.Add(new ValidationIssue(
+                        IssueSeverity.Error,
+                        "settings/archive/storage-root-invalid",
+                        $"Archive storage_root in '{Path.GetFileName(filePath)}' is invalid or unsafe. Archive syncing is disabled until it is corrected."));
+                }
+            }
+        }
+
+        private static void ApplyUpdates(ToolSettings settings, SettingsYamlDto dto)
+        {
+            if (dto?.Updates != null)
+            {
+                var current = settings.UpdateOptions ?? UpdateOptions.Defaults();
+                var branch = string.IsNullOrWhiteSpace(dto.Updates.Branch) ? current.Branch : dto.Updates.Branch.Trim();
+                var autoCheck = dto.Updates.AutoCheckOnLaunch ?? current.AutoCheckOnLaunch;
+                var repoRootOverride = dto.Updates.RepoRootOverride ?? current.RepoRootOverride ?? string.Empty;
+                settings.UpdateOptions = new UpdateOptions(branch, autoCheck, repoRootOverride);
+            }
+        }
+
+        private static void ApplyLaunchEnvironments(ToolSettings settings, SettingsYamlDto dto)
+        {
+            if (dto?.Launch != null)
+            {
+                if (!string.IsNullOrWhiteSpace(dto.Launch.DefaultEnvironment))
+                {
+                    settings.DefaultLaunchEnvironment = LaunchEnvironmentCatalog.Normalize(dto.Launch.DefaultEnvironment);
+                }
+
+                if (dto.Launch.Environments != null)
+                {
+                    foreach (var kvp in dto.Launch.Environments)
+                    {
+                        var id = LaunchEnvironmentCatalog.Normalize(kvp.Key);
+                        if (id.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        var incoming = kvp.Value ?? new LaunchEnvironmentDto();
+                        if (!settings.LaunchEnvironmentOverrides.TryGetValue(id, out var merged))
+                        {
+                            merged = new LaunchEnvironmentOverride();
+                            settings.LaunchEnvironmentOverrides[id] = merged;
+                        }
+
+                        merged.Name = incoming.Name ?? merged.Name;
+                        merged.Type = incoming.Type ?? merged.Type;
+                        merged.Command = incoming.Command ?? merged.Command;
+                        merged.Args = incoming.Args ?? merged.Args;
+                        merged.RemoteCommand = incoming.RemoteCommand ?? merged.RemoteCommand;
+                        merged.Icon = incoming.Icon ?? merged.Icon;
+                        merged.CopilotCompatible = incoming.CopilotCompatible ?? merged.CopilotCompatible;
+                    }
+                }
+            }
+        }
+
+        private static void ApplyStores(ToolSettings settings, SettingsYamlDto dto)
+        {
+            if (dto?.Stores != null)
+            {
+                foreach (var kvp in dto.Stores)
+                {
+                    if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value == null)
+                    {
+                        continue;
+                    }
+
+                    var storeType = kvp.Value.Type ?? "local";
+                    if (!string.Equals(storeType, "local", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(storeType, "ssh", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var existing = settings.Stores.FindIndex(
+                        s => string.Equals(s.Id, kvp.Key, StringComparison.OrdinalIgnoreCase));
+                    var store = new RepoStore
+                    {
+                        Id = kvp.Key,
+                        Type = storeType,
+                        Root = kvp.Value.Root ?? string.Empty,
+                        Host = kvp.Value.Host ?? string.Empty,
+                        User = kvp.Value.User ?? string.Empty,
+                        CredentialTarget = kvp.Value.CredentialTarget ?? string.Empty,
+                        Port = kvp.Value.Port
+                    };
+
+                    if (existing >= 0)
+                    {
+                        settings.Stores[existing] = store;
+                    }
+                    else
+                    {
+                        settings.Stores.Add(store);
+                    }
+                }
+            }
         }
 
         private static bool IsAllowedConfiguredPath(string path)

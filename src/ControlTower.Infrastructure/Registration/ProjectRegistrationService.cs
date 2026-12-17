@@ -80,9 +80,7 @@ namespace ControlTower.Infrastructure.Registration
                 };
             }
 
-            var projectId = string.IsNullOrWhiteSpace(request.ProjectId)
-                ? BuildProjectId(request.DisplayName)
-                : request.ProjectId.Trim();
+            var projectId = ProjectIdentity.Resolve(request.ProjectId, request.DisplayName);
 
             if (!TryLoadPortfolioForMutation(out var portfolio, out var portfolioFailure))
             {
@@ -524,30 +522,6 @@ namespace ControlTower.Infrastructure.Registration
             lines.Add("    description: Initial planning structure created by Developer Control Tower.");
 
             return lines;
-        }
-
-        private static string BuildProjectId(string displayName)
-        {
-            var builder = new StringBuilder();
-            foreach (var character in displayName.Trim().ToLowerInvariant())
-            {
-                if ((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9'))
-                {
-                    builder.Append(character);
-                }
-                else if (builder.Length == 0 || builder[builder.Length - 1] != '-')
-                {
-                    builder.Append('-');
-                }
-            }
-
-            var id = builder.ToString().Trim('-');
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                id = "project";
-            }
-
-            return id;
         }
 
         private static string BuildVsCodeSsh(string sshTarget)

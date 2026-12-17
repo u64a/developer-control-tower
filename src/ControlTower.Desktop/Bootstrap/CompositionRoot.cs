@@ -255,6 +255,7 @@ namespace ControlTower.Desktop.Bootstrap
                 registrationService,
                 storeProvider,
                 GitOperationLock,
+                new RelocateFileSystem(),
                 deleteToRecycleBin: (path, _) =>
                 {
                     try

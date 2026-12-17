@@ -1,8 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Text;
-using System.Text.RegularExpressions;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.Ssh;
@@ -11,9 +9,6 @@ namespace ControlTower.Infrastructure.Registration
 {
     public sealed class ProjectCreationService : IProjectCreationService
     {
-        private static readonly Regex SafeFolderRegex =
-            new Regex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", RegexOptions.Compiled);
-
         private readonly IStoreProvider _storeProvider;
         private readonly IProjectRegistrationService _registrationService;
         private readonly ISshService _sshService;
@@ -54,16 +49,14 @@ namespace ControlTower.Infrastructure.Registration
                 return ProjectCreationResult.Fail($"Store '{request.StoreId}' not found.");
             }
 
-            var projectId = string.IsNullOrWhiteSpace(request.ProjectId)
-                ? BuildProjectId(request.DisplayName)
-                : request.ProjectId.Trim();
+            var projectId = ProjectIdentity.Resolve(request.ProjectId, request.DisplayName);
 
             var folder = string.IsNullOrWhiteSpace(request.Folder)
                 ? projectId
                 : request.Folder.Trim();
 
             // Reject anything that could escape the store root or inject shell metacharacters.
-            if (!SafeFolderRegex.IsMatch(folder))
+            if (!ProjectIdentity.IsValidFolderName(folder))
             {
                 return ProjectCreationResult.Fail(
                     "Folder name must start with a letter or digit and contain only letters, digits, '.', '_' or '-' (max 100 chars).");
@@ -420,25 +413,6 @@ namespace ControlTower.Infrastructure.Registration
                 || unameOutput.StartsWith("SunOS", StringComparison.OrdinalIgnoreCase)
                 || unameOutput.StartsWith("CYGWIN", StringComparison.OrdinalIgnoreCase)
                 || unameOutput.StartsWith("MINGW", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string BuildProjectId(string displayName)
-        {
-            var builder = new StringBuilder();
-            foreach (var c in displayName.Trim().ToLowerInvariant())
-            {
-                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                {
-                    builder.Append(c);
-                }
-                else if (builder.Length == 0 || builder[builder.Length - 1] != '-')
-                {
-                    builder.Append('-');
-                }
-            }
-
-            var id = builder.ToString().Trim('-');
-            return string.IsNullOrWhiteSpace(id) ? "project" : id;
         }
     }
 }

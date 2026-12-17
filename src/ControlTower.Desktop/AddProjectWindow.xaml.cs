@@ -172,7 +172,7 @@ namespace ControlTower.Desktop
             if (string.IsNullOrWhiteSpace(folder))
             {
                 // Derive from display name
-                folder = BuildProjectId((DisplayNameTextBox.Text ?? string.Empty).Trim());
+                folder = ProjectIdentity.Slug(DisplayNameTextBox.Text);
             }
 
             if (string.IsNullOrWhiteSpace(folder))
@@ -299,29 +299,6 @@ namespace ControlTower.Desktop
 
             return _stores.FirstOrDefault(s =>
                 string.Equals(s.Id, storeId, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static string BuildProjectId(string displayName)
-        {
-            if (string.IsNullOrWhiteSpace(displayName))
-            {
-                return string.Empty;
-            }
-
-            var builder = new System.Text.StringBuilder();
-            foreach (var c in displayName.Trim().ToLowerInvariant())
-            {
-                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                {
-                    builder.Append(c);
-                }
-                else if (builder.Length == 0 || builder[builder.Length - 1] != '-')
-                {
-                    builder.Append('-');
-                }
-            }
-
-            return builder.ToString().Trim('-');
         }
     }
 }

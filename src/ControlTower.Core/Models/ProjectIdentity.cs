@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ControlTower.Core.Models
 {
@@ -32,6 +33,27 @@ namespace ControlTower.Core.Models
 
         /// <summary>Prefix used by <c>ProjectYamlProvider</c> when project.yml has no <c>id:</c>.</summary>
         public const string InvalidPrefix = "invalid.";
+
+        public static string Resolve(string projectId, string displayName)
+        {
+            if (!string.IsNullOrWhiteSpace(projectId)) return projectId.Trim();
+            var slug = Slug(displayName);
+            return slug.Length == 0 ? "project" : slug;
+        }
+
+        public static string Slug(string displayName)
+        {
+            var builder = new StringBuilder();
+            foreach (var c in (displayName ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                if (char.IsAsciiLetterOrDigit(c)) builder.Append(c);
+                else if (builder.Length > 0 && builder[^1] != '-') builder.Append('-');
+            }
+            return builder.ToString().TrimEnd('-');
+        }
+
+        public static bool IsValidFolderName(string folder) =>
+            Regex.IsMatch(folder ?? string.Empty, @"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z");
 
         /// <summary>
         /// Returns <see langword="true"/> when <paramref name="id"/> is not a stable,

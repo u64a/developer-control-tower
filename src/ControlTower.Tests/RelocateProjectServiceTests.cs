@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
+using ControlTower.Infrastructure.FileSystem;
 using ControlTower.Infrastructure.Git;
 
 namespace ControlTower.Tests;
@@ -244,6 +245,25 @@ public class RelocateProjectServiceTests : IDisposable
         Assert.Equal(HeadSha, result.SourceHeadSha);
         Assert.False(result.SourceIsSsh);
         Assert.False(result.TargetIsSsh);
+        Assert.False(Directory.Exists(Path.Combine(_root, "store-b")));
+    }
+
+    [Fact]
+    public async Task PreflightAsync_DestinationIsFile_RejectsWithoutChangingIt()
+    {
+        var sut = MakeService(out var inspector, out _, out _, out _);
+        var req = NewRequest("occupied");
+        req.SourceLocalPath = MakeSourceFolder("src");
+        inspector.NextClassification = MakeWorking(req.SourceLocalPath);
+        inspector.NextStatus = CleanStatus();
+        var destination = Path.Combine(MakeSourceFolder("store-b"), req.TargetFolder);
+        File.WriteAllText(destination, "keep");
+
+        var result = await sut.PreflightAsync(req, CancellationToken.None);
+
+        Assert.False(result.OkToRelocate);
+        Assert.Contains(result.Issues, issue => issue.Contains("Destination already exists"));
+        Assert.Equal("keep", File.ReadAllText(destination));
     }
 
     [Fact]
@@ -490,6 +510,31 @@ public class RelocateProjectServiceTests : IDisposable
 
         Assert.False(result.SourceIsSsh, "sentinel must not be interpreted as a real SSH target");
         Assert.DoesNotContain(result.Issues, m => m.IndexOf("SSH→SSH", StringComparison.Ordinal) >= 0);
+    }
+
+    [Fact]
+    public async Task RelocateAsync_CancelAfterVerification_DoesNotRebindOrRemoveSource()
+    {
+        var sut = MakeService(out var inspector, out var clone, out var registration, out var operationLock);
+        var request = NewRequest("cancel");
+        request.SourceLocalPath = MakeSourceFolder("source");
+        request.DeleteSourceAfterSuccess = true;
+        inspector.NextClassification = MakeWorking(request.SourceLocalPath);
+        inspector.NextStatus = CleanStatus();
+        clone.OnInvoke = (_, _) => CloneResult.Ok("main", HeadSha, "Cloned.");
+        using var cancellation = new CancellationTokenSource();
+        var progress = new SyncProgress<RelocateStepUpdate>(update =>
+        {
+            if (update is { Step: RelocateStep.VerifyDestination, State: RelocateStepState.Done })
+                cancellation.Cancel();
+        });
+
+        var result = await sut.RelocateAsync(request, progress, cancellation.Token);
+
+        Assert.True(result.Cancelled);
+        Assert.False(registration.RegisterCalled);
+        Assert.True(Directory.Exists(request.SourceLocalPath));
+        Assert.False(operationLock.IsHeld);
     }
 
     [Fact]
@@ -1049,6 +1094,7 @@ public class RelocateProjectServiceTests : IDisposable
             registrationService: registration,
             storeProvider: stores,
             gitOperationLock: lockImpl,
+            fileSystem: new RelocateFileSystem(),
             deleteToRecycleBin: deleteToRecycleBin);
     }
 

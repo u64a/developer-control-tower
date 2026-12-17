@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -19,9 +18,6 @@ namespace ControlTower.Desktop.ViewModels
     /// </summary>
     public sealed class RelocateProjectViewModel : ObservableObject
     {
-        private static readonly Regex SafeFolderRegex =
-            new Regex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", RegexOptions.Compiled);
-
         private readonly ProjectOverview _source;
         private readonly IReadOnlyList<RepoStore> _allStores;
         private readonly IRelocateProjectService _relocateService;
@@ -217,7 +213,7 @@ namespace ControlTower.Desktop.ViewModels
         }
 
         public bool CanPreflight => !IsPreflighting && !IsRelocating && _selectedTargetStore != null
-            && SafeFolderRegex.IsMatch((_targetFolder ?? string.Empty).Trim());
+            && ProjectIdentity.IsValidFolderName(_targetFolder.Trim());
         public bool CanRelocate => !IsPreflighting && !IsRelocating && _isPreflightGreen;
         public bool CanCancel => IsPreflighting || IsRelocating;
         public bool CanClose => !IsRelocating;
@@ -451,7 +447,7 @@ namespace ControlTower.Desktop.ViewModels
             var preview = store.IsSsh
                 ? $"{(string.IsNullOrEmpty(store.User) ? string.Empty : store.User + "@")}{store.Host}:{store.Root.TrimEnd('/', '\\')}\\{folder}"
                 : System.IO.Path.GetFullPath(System.IO.Path.Combine(store.Root, folder));
-            ResolvedTargetPathPreview = SafeFolderRegex.IsMatch(folder)
+            ResolvedTargetPathPreview = ProjectIdentity.IsValidFolderName(folder)
                 ? preview
                 : preview + "  (invalid folder name)";
             OnPropertyChanged(nameof(CanPreflight));
