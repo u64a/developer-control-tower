@@ -29,6 +29,7 @@ namespace ControlTower.Desktop
 
         private LibraryIndex _index;
         private CancellationTokenSource _fileEnumerationCts;
+        private int _loadVersion;
 
         public LibraryWindow(
             ILibraryProvider libraryProvider,
@@ -49,60 +50,66 @@ namespace ControlTower.Desktop
             _libraryRoot = libraryRoot;
             _preselectedProjectIds = preselectedProjectIds;
 
-            LibraryRootText.Text = string.IsNullOrWhiteSpace(libraryRoot)
-                ? "No library configured"
-                : libraryRoot;
-
             AssetFilesList.ItemsSource = _assetFiles;
             Loaded += async (_, _) => await LoadLibraryAsync();
+            Closed += (_, _) =>
+            {
+                _loadVersion++;
+                _fileEnumerationCts?.Cancel();
+            };
         }
 
-        private async Task LoadLibraryAsync()
+        internal async Task LoadLibraryAsync()
         {
+            var version = ++_loadVersion;
+            _index = null;
             AssetTree.Items.Clear();
+            await ShowAssetAsync(null);
+            EmptyState.Visibility = Visibility.Collapsed;
+            MainContent.Visibility = Visibility.Visible;
+            LibraryRootText.ToolTip = null;
+            LibraryRootText.Text = string.IsNullOrWhiteSpace(_libraryRoot) ? "No library configured" : _libraryRoot;
+            AssetTitleText.Text = "Loading library...";
 
-            if (string.IsNullOrWhiteSpace(_libraryRoot) || !Directory.Exists(_libraryRoot))
+            LibraryIndex index;
+            try
+            {
+                index = await Task.Run(() => Directory.Exists(_libraryRoot) ? _libraryProvider.LoadLibrary(_libraryRoot) : null);
+            }
+            catch (Exception ex)
+            {
+                if (version != _loadVersion) return;
+                AssetTitleText.Text = "Library load failed";
+                AssetDescriptionText.Text = ex.Message;
+                return;
+            }
+
+            if (version != _loadVersion) return;
+            DisplayLibrary(index);
+        }
+
+        private void DisplayLibrary(LibraryIndex index)
+        {
+            if (index == null)
             {
                 AssetTitleText.Text = "Library folder not found";
                 AssetDescriptionText.Text = "Configure the library path in Settings.";
                 return;
             }
 
-            AssetTitleText.Text = "Loading library...";
-            AssetDescriptionText.Text = string.Empty;
-
-            // Read library index off the UI thread — disk IO over potentially
-            // many asset folders.
-            LibraryIndex index;
-            try
-            {
-                index = await Task.Run(() => _libraryProvider.LoadLibrary(_libraryRoot)).ConfigureAwait(true);
-            }
-            catch (Exception ex)
-            {
-                AssetTitleText.Text = "Library load failed";
-                AssetDescriptionText.Text = ex.Message;
-                return;
-            }
-
             _index = index;
-            if (_index?.Issues.Count > 0)
+            if (_index.Issues.Count > 0)
             {
                 LibraryRootText.Text =
                     $"{_libraryRoot} | {_index.Issues.Count} library issue{(_index.Issues.Count == 1 ? string.Empty : "s")}";
                 LibraryRootText.ToolTip = string.Join(Environment.NewLine, _index.Issues);
             }
-            else
-            {
-                LibraryRootText.Text = _libraryRoot;
-                LibraryRootText.ToolTip = null;
-            }
 
-            if (_index == null || _index.Assets.Count == 0)
+            if (_index.Assets.Count == 0)
             {
                 AssetTitleText.Text = "No assets";
                 AssetDescriptionText.Text = "library.yml has no assets, or the file is missing.";
-                if (_index?.Issues.Count > 0)
+                if (_index.Issues.Count > 0)
                 {
                     EmptyState.Heading = "Library entries blocked";
                     EmptyState.Hint = _index.Issues[0];
@@ -117,8 +124,6 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            EmptyState.Visibility = Visibility.Collapsed;
-            MainContent.Visibility = Visibility.Visible;
             AssetTitleText.Text = "Select an asset";
 
             foreach (var grp in _index.Assets.GroupBy(a => a.TypeId, StringComparer.OrdinalIgnoreCase)
@@ -151,10 +156,12 @@ namespace ControlTower.Desktop
                 t => string.Equals(t.Id, asset.TypeId, StringComparison.OrdinalIgnoreCase));
         }
 
-        private void AssetTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
+        private async void AssetTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
+            => await ShowAssetAsync(SelectedAsset);
+
+        internal async Task ShowAssetAsync(LibraryAsset asset)
         {
-            var asset = SelectedAsset;
-            CancelPendingFileEnumeration();
+            _fileEnumerationCts?.Cancel();
             _assetFiles.Clear();
 
             if (asset == null)
@@ -182,114 +189,36 @@ namespace ControlTower.Desktop
             PushManyButton.IsEnabled = true;
             PullButton.IsEnabled = true;
 
-            // Files preview: enumerate off the UI thread and push results back
-            // in batches so a large asset directory never freezes the window.
-            BeginFileEnumeration(asset);
-        }
-
-        private void BeginFileEnumeration(LibraryAsset asset)
-        {
-            var cts = new CancellationTokenSource();
+            using var cts = new CancellationTokenSource();
             _fileEnumerationCts = cts;
             var token = cts.Token;
-
-            var root = asset.AbsoluteRoot;
-            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            try
             {
-                _assetFiles.Add("(no files)");
-                return;
+                await Task.Run(() => StreamPreviewAsync(asset, token), token);
+                if (!token.IsCancellationRequested && _assetFiles.Count == 0)
+                    _assetFiles.Add("(no files)");
             }
-
-            var dispatcher = Dispatcher;
-
-            Task.Run(() =>
+            catch (Exception ex)
             {
-                var batch = new List<string>(FileBatchSize);
-                int total = 0;
-                try
-                {
-                    foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-                    {
-                        if (token.IsCancellationRequested)
-                        {
-                            return;
-                        }
-
-                        if (string.Equals(Path.GetFileName(path), "asset.yml", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        batch.Add(Path.GetRelativePath(root, path));
-                        if (batch.Count >= FileBatchSize)
-                        {
-                            FlushBatch(dispatcher, batch, token);
-                            total += batch.Count;
-                            batch = new List<string>(FileBatchSize);
-                        }
-                    }
-
-                    if (batch.Count > 0 && !token.IsCancellationRequested)
-                    {
-                        FlushBatch(dispatcher, batch, token);
-                        total += batch.Count;
-                    }
-
-                    if (total == 0 && !token.IsCancellationRequested)
-                    {
-                        dispatcher.InvokeAsync(() =>
-                        {
-                            if (!token.IsCancellationRequested)
-                            {
-                                _assetFiles.Add("(no files)");
-                            }
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (token.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    dispatcher.InvokeAsync(() =>
-                    {
-                        if (!token.IsCancellationRequested)
-                        {
-                            _assetFiles.Add("Error: " + ex.Message);
-                        }
-                    });
-                }
-            }, token);
+                if (!token.IsCancellationRequested) _assetFiles.Add("Error: " + ex.Message);
+            }
+            finally
+            {
+                if (_fileEnumerationCts == cts) _fileEnumerationCts = null;
+            }
         }
 
-        private void FlushBatch(Dispatcher dispatcher, List<string> batch, CancellationToken token)
+        private async Task StreamPreviewAsync(LibraryAsset asset, CancellationToken token)
         {
-            // Sort within the batch so the UI shows a stable order without
-            // having to hold every path in memory before paint.
-            batch.Sort(StringComparer.OrdinalIgnoreCase);
-            var snapshot = batch.ToArray();
-            dispatcher.InvokeAsync(() =>
+            // Wait for each UI batch so a large folder cannot flood the dispatcher.
+            foreach (var batch in _libraryProvider.EnumerateAssetFiles(_libraryRoot, asset, token).Chunk(FileBatchSize))
             {
-                if (token.IsCancellationRequested)
+                token.ThrowIfCancellationRequested();
+                Array.Sort(batch, StringComparer.OrdinalIgnoreCase);
+                await Dispatcher.InvokeAsync(() =>
                 {
-                    return;
-                }
-                foreach (var item in snapshot)
-                {
-                    _assetFiles.Add(item);
-                }
-            });
-        }
-
-        private void CancelPendingFileEnumeration()
-        {
-            var existing = _fileEnumerationCts;
-            if (existing != null)
-            {
-                existing.Cancel();
-                existing.Dispose();
-                _fileEnumerationCts = null;
+                    foreach (var item in batch) _assetFiles.Add(item);
+                }, DispatcherPriority.Background, token);
             }
         }
 
@@ -376,7 +305,6 @@ namespace ControlTower.Desktop
 
         private void CloseClick(object sender, RoutedEventArgs e)
         {
-            CancelPendingFileEnumeration();
             Close();
         }
     }

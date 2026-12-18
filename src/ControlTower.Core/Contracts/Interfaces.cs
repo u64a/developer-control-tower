@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using ControlTower.Core.Models;
 
 namespace ControlTower.Core.Contracts
@@ -73,6 +74,9 @@ namespace ControlTower.Core.Contracts
         LibraryIndex LoadLibrary(string libraryRoot);
 
         LibraryAsset GetAsset(string libraryRoot, string assetId);
+
+        /// <summary>Streams relative content paths for the selected asset's file preview.</summary>
+        IEnumerable<string> EnumerateAssetFiles(string libraryRoot, LibraryAsset asset, CancellationToken token);
 
         /// <summary>Append a new asset to library.yml + write its asset.yml.
         /// Best-effort preservation of the registry; comments may be lost.</summary>

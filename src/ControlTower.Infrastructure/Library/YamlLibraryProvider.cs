@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Infrastructure.Diagnostics;
@@ -16,6 +17,29 @@ namespace ControlTower.Infrastructure.Library
 {
     public sealed class YamlLibraryProvider : ILibraryProvider
     {
+        public IEnumerable<string> EnumerateAssetFiles(string libraryRoot, LibraryAsset asset, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(asset.AbsoluteRoot)) yield break;
+            if (!LibraryPathContainment.TryValidateLocalDescendant(libraryRoot, asset.AbsoluteRoot,
+                    inspectRootForReparsePoint: false, out var root, out var issue))
+                throw new InvalidDataException(issue);
+            if (!Directory.Exists(root)) yield break;
+
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = false
+            };
+            foreach (var path in Directory.EnumerateFiles(root, "*", options))
+            {
+                token.ThrowIfCancellationRequested();
+                if (!AssetTransferFiles.IsMetadata(path))
+                    yield return Path.GetRelativePath(root, path);
+            }
+        }
+
         public LibraryIndex LoadLibrary(string libraryRoot)
         {
             var index = new LibraryIndex { LibraryRoot = libraryRoot ?? string.Empty };

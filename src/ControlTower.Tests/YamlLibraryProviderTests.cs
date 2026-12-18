@@ -14,6 +14,47 @@ public class YamlLibraryProviderTests
         Description = "A: guide's #1", Tags = ["docs"], Files = ["guide.md"],
     };
 
+    [Fact]
+    public void Preview_ReturnsRelativeContentOnlyAndStopsWhenCancelled()
+    {
+        var lib = MakeLib();
+        try
+        {
+            var provider = new YamlLibraryProvider();
+            var asset = ExampleAsset();
+            asset.AbsoluteRoot = Path.Combine(lib, asset.Path);
+            Assert.Empty(provider.EnumerateAssetFiles(lib, asset, default));
+            var nested = Directory.CreateDirectory(Path.Combine(asset.AbsoluteRoot, "notes"));
+            File.WriteAllText(Path.Combine(asset.AbsoluteRoot, "asset.yml"), "");
+            File.WriteAllText(Path.Combine(asset.AbsoluteRoot, "guide.md"), "");
+            File.WriteAllText(Path.Combine(nested.FullName, "ASSET.YML"), "");
+            File.WriteAllText(Path.Combine(nested.FullName, "readme.txt"), "");
+            Assert.Equal(new[] { "guide.md", Path.Combine("notes", "readme.txt") },
+                provider.EnumerateAssetFiles(lib, asset, default).Order(StringComparer.Ordinal));
+
+            using var cancellation = new CancellationTokenSource();
+            using var files = provider.EnumerateAssetFiles(lib, asset, cancellation.Token).GetEnumerator();
+            Assert.True(files.MoveNext());
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => files.MoveNext());
+        }
+        finally { Cleanup(lib); }
+    }
+
+    [Fact]
+    public void Preview_RefusesAnAssetOutsideTheSelectedLibrary()
+    {
+        var lib = MakeLib();
+        var other = MakeLib();
+        try
+        {
+            var asset = new LibraryAsset { AbsoluteRoot = other };
+            Assert.Throws<InvalidDataException>(() =>
+                new YamlLibraryProvider().EnumerateAssetFiles(lib, asset, default).ToList());
+        }
+        finally { Cleanup(lib, other); }
+    }
+
     [Theory]
     [InlineData("assets: [")]
     [InlineData("assets: not-a-list")]
