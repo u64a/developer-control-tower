@@ -176,10 +176,16 @@ namespace ControlTower.Infrastructure.Git
                 return snapshot;
             }
 
+            var status = run("status --porcelain");
+            if (!status.Success)
+            {
+                snapshot.StatusMessage = "Git working tree status unavailable";
+                return snapshot;
+            }
+
             snapshot.Branch = branch;
             snapshot.IsAvailable = true;
-            var status = run("status --porcelain");
-            snapshot.IsDirty = status.Success && !string.IsNullOrWhiteSpace(status.Output);
+            snapshot.IsDirty = !string.IsNullOrWhiteSpace(status.Output);
             ReadUpstream(snapshot, run("rev-list --left-right --count HEAD...@{upstream}"));
             var log = run("log -1 --format=%ci");
             if (log.Success && DateTime.TryParse(log.Output, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var parsed))

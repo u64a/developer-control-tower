@@ -281,6 +281,20 @@ public class GitRepoScannerSshTests
     }
 
     [Fact]
+    public void ScanSsh_FailedStatusAfterValidHeadCannotReportCleanWorkingTree()
+    {
+        var fake = new CapturingSshService(SshResult.Ok("main"), SshResult.Fail("command timed out"));
+        var scanner = BuildScanner(fake, PosixStore("/src", host: "host.invalid"));
+
+        var snapshot = scanner.Scan("host.invalid:/src/demo");
+
+        Assert.False(snapshot.IsAvailable);
+        Assert.Contains("working tree status unavailable", snapshot.StatusMessage);
+        Assert.Equal(2, fake.Commands.Count);
+        Assert.Contains("status --porcelain", fake.Commands[1]);
+    }
+
+    [Fact]
     public void ScanSsh_RequiredBranchProbeFailure_ReturnsUnavailable()
     {
         var fake = new CapturingSshService(
