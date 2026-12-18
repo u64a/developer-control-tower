@@ -128,96 +128,45 @@ namespace ControlTower.Infrastructure.FileSystem
                 return result;
             }
 
-            var list = (relativePaths ?? Enumerable.Empty<string>())
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .Select(p => p.Replace('\\', '/').Trim('/'))
-                .Where(p => IsSafeRelative(p))
-                .ToList();
-
             try
             {
-                if (!source.IsSsh && !destination.IsSsh)
+                var paths = (relativePaths ?? Enumerable.Empty<string>())
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => p.Replace('\\', '/').TrimEnd('/'))
+                    .Where(IsSafeRelative)
+                    .ToList();
+                ct.ThrowIfCancellationRequested();
+                var remote = source.IsSsh ? source : destination;
+                using var sftp = remote.IsSsh && paths.Count > 0 ? OpenSftp(remote) : null;
+                sftp?.Connect();
+                foreach (var rel in paths)
                 {
-                    foreach (var rel in list)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var srcAbs = ResolveLocal(source.LocalPath, rel);
-                        var tgtAbs = ResolveLocal(destination.LocalPath, rel);
-                        if (srcAbs == null || tgtAbs == null) continue;
-                        if (!File.Exists(srcAbs)) continue;
+                    ct.ThrowIfCancellationRequested();
+                    var src = ResolveFile(source, rel);
+                    var target = ResolveFile(destination, rel);
+                    if (src == null || target == null) continue;
+                    if (source.IsSsh ? !sftp!.Exists(src) : !File.Exists(src)) continue;
+                    var size = source.IsSsh ? sftp!.GetAttributes(src).Size : new FileInfo(src).Length;
+                    if (SkipLargeFile(size, maxFileBytes, rel, result)) continue;
 
-                        var fi = new FileInfo(srcAbs);
-                        if (fi.Length > maxFileBytes)
-                        {
-                            result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                            result.FilesSkipped++;
-                            continue;
-                        }
-
-                        Directory.CreateDirectory(Path.GetDirectoryName(tgtAbs)!);
-                        File.Copy(srcAbs, tgtAbs, overwrite: true);
-                        result.FilesCopied++;
-                        result.BytesCopied += fi.Length;
-                    }
-                }
-                else if (!source.IsSsh && destination.IsSsh)
-                {
-                    using var sftp = OpenSftp(destination);
-                    sftp.Connect();
-                    bool remoteIsWindows = ContainsWindowsSeparator(destination.RemotePath);
-                    foreach (var rel in list)
+                    if (destination.IsSsh)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var srcAbs = ResolveLocal(source.LocalPath, rel);
-                        if (srcAbs == null || !File.Exists(srcAbs)) continue;
-                        var fi = new FileInfo(srcAbs);
-                        if (fi.Length > maxFileBytes)
-                        {
-                            result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                            result.FilesSkipped++;
-                            continue;
-                        }
-                        var sftpDest = NormaliseSftpPath(JoinRemote(destination.RemotePath, rel, remoteIsWindows ? '\\' : '/'), remoteIsWindows);
-                        EnsureRemoteDirectory(sftp, GetParentSftpPath(sftpDest));
-                        using var fs = File.OpenRead(srcAbs);
-                        sftp.UploadFile(fs, sftpDest, canOverride: true);
-                        result.FilesCopied++;
-                        result.BytesCopied += fi.Length;
+                        EnsureRemoteDirectory(sftp!, GetParentSftpPath(target));
+                        using var file = File.OpenRead(src);
+                        sftp!.UploadFile(file, target, canOverride: true);
                     }
-                    sftp.Disconnect();
-                }
-                else
-                {
-                    using var sftp = OpenSftp(source);
-                    sftp.Connect();
-                    bool remoteIsWindows = ContainsWindowsSeparator(source.RemotePath);
-                    foreach (var rel in list)
+                    else if (source.IsSsh)
+                        WriteDownload(target, stream => sftp!.DownloadFile(src, stream), ct);
+                    else
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var sftpSrc = NormaliseSftpPath(JoinRemote(source.RemotePath, rel, remoteIsWindows ? '\\' : '/'), remoteIsWindows);
-                        if (!sftp.Exists(sftpSrc)) continue;
-                        var attrs = sftp.GetAttributes(sftpSrc);
-                        if (attrs.Size > maxFileBytes)
-                        {
-                            result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                            result.FilesSkipped++;
-                            continue;
-                        }
-                        var tgtAbs = ResolveLocal(destination.LocalPath, rel);
-                        if (tgtAbs == null) continue;
-                        Directory.CreateDirectory(Path.GetDirectoryName(tgtAbs)!);
-                        using var fs = File.Create(tgtAbs);
-                        sftp.DownloadFile(sftpSrc, fs);
-                        result.FilesCopied++;
-                        result.BytesCopied += attrs.Size;
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        File.Copy(src, target, overwrite: true);
                     }
-                    sftp.Disconnect();
+                    result.FilesCopied++;
+                    result.BytesCopied += size;
                 }
-
-                if (string.IsNullOrEmpty(result.ErrorMessage))
-                {
-                    result.Success = true;
-                }
+                sftp?.Disconnect();
+                result.Success = true;
             }
             catch (OperationCanceledException)
             {
@@ -230,6 +179,42 @@ namespace ControlTower.Infrastructure.FileSystem
             }
 
             return result;
+        }
+
+        private static string? ResolveFile(RelocateEndpoint endpoint, string relative)
+        {
+            if (!endpoint.IsSsh) return ResolveLocal(endpoint.LocalPath, relative);
+            var windows = ContainsWindowsSeparator(endpoint.RemotePath);
+            return NormaliseSftpPath(JoinRemote(endpoint.RemotePath, relative, windows ? '\\' : '/'), windows);
+        }
+
+        private static bool SkipLargeFile(long size, long limit, string relative, RelocateTransferResult result)
+        {
+            if (size <= limit) return false;
+            result.Warnings.Add($"Skipped large file (>{limit / (1024 * 1024)} MB): {relative}");
+            result.FilesSkipped++;
+            return true;
+        }
+
+        internal static void WriteDownload(string target, Action<Stream> download, CancellationToken ct)
+        {
+            var directory = Path.GetDirectoryName(target)!;
+            Directory.CreateDirectory(directory);
+            var staged = Path.Combine(directory, Path.GetRandomFileName());
+            var stream = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (stream) download(stream);
+                ct.ThrowIfCancellationRequested();
+                File.Move(staged, target, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(staged); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
         }
 
         private static void CopyLocalDirectory(
@@ -257,12 +242,7 @@ namespace ControlTower.Infrastructure.FileSystem
 
                 var fi = new FileInfo(file);
                 var rel = Path.GetRelativePath(srcDir, file);
-                if (fi.Length > maxFileBytes)
-                {
-                    result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                    result.FilesSkipped++;
-                    continue;
-                }
+                if (SkipLargeFile(fi.Length, maxFileBytes, rel, result)) continue;
                 var dest = Path.Combine(tgtDir, rel);
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 File.Copy(file, dest, overwrite: true);
@@ -301,12 +281,7 @@ namespace ControlTower.Infrastructure.FileSystem
                 ct.ThrowIfCancellationRequested();
                 var fi = new FileInfo(file);
                 var rel = Path.GetRelativePath(srcDir, file).Replace('\\', '/');
-                if (fi.Length > maxFileBytes)
-                {
-                    result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                    result.FilesSkipped++;
-                    continue;
-                }
+                if (SkipLargeFile(fi.Length, maxFileBytes, rel, result)) continue;
                 var relRemote = remoteIsWindows ? rel.Replace('/', '\\') : rel;
                 var remoteAbs = JoinRemote(remoteBase, relRemote, remoteSep);
                 var sftpDest = NormaliseSftpPath(remoteAbs, remoteIsWindows);
@@ -352,21 +327,14 @@ namespace ControlTower.Infrastructure.FileSystem
                 var attrs = sftp.GetAttributes(remoteFile);
                 var relSftp = remoteFile.Substring(remoteBaseSftp.Length).TrimStart('/');
                 var rel = relSftp.Replace('/', Path.DirectorySeparatorChar);
-                if (attrs.Size > maxFileBytes)
-                {
-                    result.Warnings.Add($"Skipped large file (>{maxFileBytes / (1024 * 1024)} MB): {rel}");
-                    result.FilesSkipped++;
-                    continue;
-                }
+                if (SkipLargeFile(attrs.Size, maxFileBytes, rel, result)) continue;
                 var tgtAbs = Path.GetFullPath(Path.Combine(tgtDir, rel));
                 if (!IsUnder(tgtAbs, tgtDir))
                 {
                     result.Warnings.Add($"Skipped path-escape: {rel}");
                     continue;
                 }
-                Directory.CreateDirectory(Path.GetDirectoryName(tgtAbs)!);
-                using var fs = File.Create(tgtAbs);
-                sftp.DownloadFile(remoteFile, fs);
+                WriteDownload(tgtAbs, stream => sftp.DownloadFile(remoteFile, stream), ct);
                 result.FilesCopied++;
                 result.BytesCopied += attrs.Size;
             }
