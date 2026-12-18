@@ -1,14 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
-using ControlTower.Core.UseCases;
+using ControlTower.Desktop.ViewModels;
 
 namespace ControlTower.Desktop
 {
@@ -19,18 +18,17 @@ namespace ControlTower.Desktop
         private readonly string _libraryRoot;
         private readonly IAssetTransferService _transferService;
         private readonly IAuditLogger _auditLogger;
-        private readonly ControlTowerService _controlTowerService;
 
         private AssetPushPlan _currentPlan;
-        private readonly ObservableCollection<ChangeRow> _rows = new();
+        private readonly ObservableCollection<AssetChangeRow> _rows = new();
 
-        public PushAssetDialog(
+        internal PushAssetDialog(
             LibraryAsset asset,
             AssetType assetType,
             string libraryRoot,
             IAssetTransferService transferService,
             IAuditLogger auditLogger,
-            ControlTowerService controlTowerService)
+            IReadOnlyList<AssetProjectChoice> projects)
         {
             InitializeComponent();
 
@@ -39,7 +37,6 @@ namespace ControlTower.Desktop
             _libraryRoot = libraryRoot;
             _transferService = transferService;
             _auditLogger = auditLogger;
-            _controlTowerService = controlTowerService;
 
             AssetSubtitleText.Text = $"{asset.Id}  ·  {asset.TypeId}" +
                 (string.IsNullOrWhiteSpace(asset.Version) ? string.Empty : $"  ·  v{asset.Version}");
@@ -47,7 +44,8 @@ namespace ControlTower.Desktop
             ChangesGrid.ItemsSource = _rows;
             UpdateEmptyPreviewVisibility();
 
-            PopulateProjects();
+            AssetProjectChoice.Populate(ProjectComboBox, projects);
+            UpdateResolvedTarget();
         }
 
         private void UpdateEmptyPreviewVisibility()
@@ -63,83 +61,28 @@ namespace ControlTower.Desktop
             }
         }
 
-        private void PopulateProjects()
-        {
-            ProjectComboBox.Items.Clear();
-
-            // Capture full project info up-front so we can detect SSH targets.
-            foreach (var overview in _controlTowerService.LoadPortfolio())
-            {
-                var def = _controlTowerService.GetProjectDefinition(
-                    new ProjectRef { Id = overview.Id, Path = overview.SourcePath });
-
-                bool isSsh = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.SshTarget);
-
-                bool localExists = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.LocalPath)
-                    && Directory.Exists(def.Locations.LocalPath);
-
-                bool usable = isSsh || localExists;
-
-                var item = new ComboBoxItem
-                {
-                    Tag = def,
-                    Content = overview.DisplayName +
-                              (isSsh ? "  —  SSH" : string.Empty) +
-                              (!usable ? "  —  (no local path)" : string.Empty),
-                    IsEnabled = usable,
-                };
-                ProjectComboBox.Items.Add(item);
-            }
-
-            if (ProjectComboBox.Items.Count > 0)
-            {
-                foreach (ComboBoxItem item in ProjectComboBox.Items)
-                {
-                    if (item.IsEnabled)
-                    {
-                        ProjectComboBox.SelectedItem = item;
-                        break;
-                    }
-                }
-            }
-
-            UpdateResolvedTarget();
-        }
-
-        private ProjectDefinition SelectedProject
-            => (ProjectComboBox.SelectedItem as ComboBoxItem)?.Tag as ProjectDefinition;
-
-        private string SelectedTargetRoot
-        {
-            get
-            {
-                var p = SelectedProject;
-                if (p?.Locations == null) return null;
-                // Prefer SshTarget when present so SSH-hosted projects route via SFTP.
-                if (!string.IsNullOrWhiteSpace(p.Locations.SshTarget))
-                {
-                    return p.Locations.SshTarget;
-                }
-                return p.Locations.LocalPath;
-            }
-        }
-
-        private bool SelectedIsSsh
-            => !string.IsNullOrWhiteSpace(SelectedProject?.Locations?.SshTarget);
+        private AssetProjectChoice SelectedProject
+            => (ProjectComboBox.SelectedItem as ComboBoxItem)?.Tag as AssetProjectChoice;
 
         private void ProjectComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            ClearPreview();
             UpdateResolvedTarget();
+        }
+
+        private void ClearPreview()
+        {
+            _currentPlan = null;
             _rows.Clear();
+            UpdateEmptyPreviewVisibility();
             ApplyButton.IsEnabled = false;
             ChangeSummaryText.Text = string.Empty;
+            StatusText.Text = string.Empty;
         }
 
         private void UpdateResolvedTarget()
         {
-            var targetRoot = SelectedTargetRoot;
+            var targetRoot = SelectedProject?.Root;
             if (string.IsNullOrWhiteSpace(targetRoot))
             {
                 ResolvedTargetText.Text = "Pick a project to resolve the target path.";
@@ -154,7 +97,7 @@ namespace ControlTower.Desktop
 
             // For SSH targets show the host:remotepath shape; for local show the
             // resolved absolute path.
-            if (SelectedIsSsh)
+            if (SelectedProject.IsSsh)
             {
                 ResolvedTargetText.Text = targetRoot + " → " + targetRel + "  (SFTP)";
             }
@@ -167,7 +110,8 @@ namespace ControlTower.Desktop
 
         private void PreviewClick(object sender, RoutedEventArgs e)
         {
-            var targetRoot = SelectedTargetRoot;
+            ClearPreview();
+            var targetRoot = SelectedProject?.Root;
             if (string.IsNullOrWhiteSpace(targetRoot))
             {
                 return;
@@ -175,7 +119,7 @@ namespace ControlTower.Desktop
 
             try
             {
-                StatusText.Text = SelectedIsSsh
+                StatusText.Text = SelectedProject.IsSsh
                     ? "Connecting and diffing over SFTP..."
                     : "Diffing...";
                 System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
@@ -189,10 +133,9 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            _rows.Clear();
             foreach (var change in _currentPlan.Changes.OrderBy(c => c.Kind).ThenBy(c => c.RelativePath))
             {
-                _rows.Add(new ChangeRow(change));
+                _rows.Add(new AssetChangeRow(change, pulling: false));
             }
             UpdateEmptyPreviewVisibility();
 
@@ -227,7 +170,7 @@ namespace ControlTower.Desktop
 
         private void ApplyClick(object sender, RoutedEventArgs e)
         {
-            if (_currentPlan == null)
+            if (_currentPlan == null || !ApplyButton.IsEnabled)
             {
                 return;
             }
@@ -239,7 +182,7 @@ namespace ControlTower.Desktop
             }
 
             ApplyButton.IsEnabled = false;
-            StatusText.Text = SelectedIsSsh ? "Uploading over SFTP..." : "Applying...";
+            StatusText.Text = SelectedProject.IsSsh ? "Uploading over SFTP..." : "Applying...";
             System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
                 () => { }, System.Windows.Threading.DispatcherPriority.Render);
 
@@ -272,50 +215,6 @@ namespace ControlTower.Desktop
         private void CancelClick(object sender, RoutedEventArgs e)
         {
             Close();
-        }
-
-        private sealed class ChangeRow : INotifyPropertyChanged
-        {
-            public ChangeRow(FileChange source)
-            {
-                Source = source;
-                _apply = source.Apply;
-            }
-
-            public FileChange Source { get; }
-            public string RelativePath => Source.RelativePath;
-            public string KindLabel => Source.Kind switch
-            {
-                FileChangeKind.New => "+ new",
-                FileChangeKind.Modified => "~ modified",
-                FileChangeKind.Identical => "  identical",
-                _ => Source.Kind.ToString(),
-            };
-            public string SourceSizeLabel => FormatSize(Source.SourceSize);
-            public string TargetSizeLabel => Source.TargetSize.HasValue ? FormatSize(Source.TargetSize.Value) : "-";
-
-            private bool _apply;
-            public bool Apply
-            {
-                get => _apply;
-                set
-                {
-                    if (_apply != value)
-                    {
-                        _apply = value;
-                        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Apply)));
-                    }
-                }
-            }
-
-            public event PropertyChangedEventHandler PropertyChanged;
-
-            private static string FormatSize(long bytes)
-            {
-                if (bytes < 1024) return bytes + " B";
-                if (bytes < 1024 * 1024) return (bytes / 1024.0).ToString("0.#") + " KB";
-                return (bytes / (1024.0 * 1024)).ToString("0.#") + " MB";
-            }
         }
     }
 }

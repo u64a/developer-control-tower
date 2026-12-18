@@ -222,7 +222,32 @@ namespace ControlTower.Desktop
             }
         }
 
-        private void PushClick(object sender, RoutedEventArgs e)
+        private async Task<(AssetProjectChoice[] Projects, LibraryIndex Index)> LoadDialogDataAsync(bool refreshIndex = false)
+        {
+            var version = _loadVersion;
+            IsEnabled = false;
+            try
+            {
+                var data = await Task.Run(() =>
+                {
+                    var projects = _controlTowerService.LoadProjectDefinitions()
+                        .Select(project => new AssetProjectChoice(project)).ToArray();
+                    return (projects, refreshIndex ? _libraryProvider.LoadLibrary(_libraryRoot) : null);
+                });
+                return version == _loadVersion ? data : default;
+            }
+            catch (Exception ex)
+            {
+                if (version == _loadVersion) AssetDescriptionText.Text = "Could not load projects: " + ex.Message;
+                return default;
+            }
+            finally
+            {
+                IsEnabled = true;
+            }
+        }
+
+        private async void PushClick(object sender, RoutedEventArgs e)
         {
             var asset = SelectedAsset;
             var type = ResolveType(asset);
@@ -231,13 +256,15 @@ namespace ControlTower.Desktop
                 return;
             }
 
+            var (projects, _) = await LoadDialogDataAsync();
+            if (projects == null) return;
             var dialog = new PushAssetDialog(
-                asset, type, _libraryRoot, _transferService, _auditLogger, _controlTowerService);
+                asset, type, _libraryRoot, _transferService, _auditLogger, projects);
             dialog.Owner = this;
             dialog.ShowDialog();
         }
 
-        private void PushManyClick(object sender, RoutedEventArgs e)
+        private async void PushManyClick(object sender, RoutedEventArgs e)
         {
             var asset = SelectedAsset;
             var type = ResolveType(asset);
@@ -246,8 +273,10 @@ namespace ControlTower.Desktop
                 return;
             }
 
+            var (projects, _) = await LoadDialogDataAsync();
+            if (projects == null) return;
             var dialog = new PushToManyDialog(
-                asset, type, _libraryRoot, _transferService, _auditLogger, _controlTowerService,
+                asset, type, _libraryRoot, _transferService, _auditLogger, projects,
                 _preselectedProjectIds);
             dialog.Owner = this;
             dialog.ShowDialog();
@@ -263,8 +292,10 @@ namespace ControlTower.Desktop
             }
             var assetIdToReselect = asset.Id;
 
+            var (projects, _) = await LoadDialogDataAsync();
+            if (projects == null) return;
             var dialog = new PullAssetDialog(
-                asset, type, _libraryRoot, _transferService, _libraryProvider, _auditLogger, _controlTowerService);
+                asset, type, _libraryRoot, _transferService, _libraryProvider, _auditLogger, projects);
             dialog.Owner = this;
             dialog.ShowDialog();
 
@@ -295,7 +326,9 @@ namespace ControlTower.Desktop
 
         private async void CaptureClick(object sender, RoutedEventArgs e)
         {
-            var dialog = new CaptureAssetDialog(_libraryProvider, _captureService, _controlTowerService, _libraryRoot);
+            var (projects, index) = await LoadDialogDataAsync(refreshIndex: true);
+            if (projects == null || index == null) return;
+            var dialog = new CaptureAssetDialog(index, _captureService, projects, _libraryRoot);
             dialog.Owner = this;
             if (dialog.ShowDialog() == true && dialog.Captured)
             {

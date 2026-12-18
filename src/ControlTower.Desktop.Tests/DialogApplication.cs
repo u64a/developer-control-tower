@@ -32,6 +32,8 @@ public sealed class DialogApplication : IAsyncLifetime
                     app.Resources[key] = new Style();
                 app.Resources["SecondaryTextBrush"] = Brushes.Gray;
                 app.Resources["WarningBrush"] = Brushes.Orange;
+                app.Resources["PositiveBrush"] = Brushes.Green;
+                app.Resources["TabularNumericCellStyle"] = new Style(typeof(System.Windows.Controls.TextBlock));
                 _dispatcher = app.Dispatcher;
                 _ready.SetResult();
                 await _stop.Task;

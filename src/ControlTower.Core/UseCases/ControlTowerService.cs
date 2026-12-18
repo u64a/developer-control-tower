@@ -69,8 +69,14 @@ namespace ControlTower.Core.UseCases
         }
 
         public IReadOnlyList<ProjectOverview> LoadPortfolio()
+            => LoadProjectedProjects(reference => LoadProject(reference, false), overview => overview.Id);
+
+        /// <summary>Read only the active profile's definitions, without composing overviews or reading snapshots.</summary>
+        public IReadOnlyList<ProjectDefinition> LoadProjectDefinitions()
+            => LoadProjectedProjects(GetProjectDefinition, project => project.Id);
+
+        private IReadOnlyList<T> LoadProjectedProjects<T>(Func<ProjectRef, T> load, Func<T, string> getId)
         {
-            var results = new List<ProjectOverview>();
             var portfolio = _portfolioProvider.LoadPortfolio();
 
             // Profile projection is applied to canonical ProjectRef identities
@@ -80,25 +86,16 @@ namespace ControlTower.Core.UseCases
             var projectedProjects = WorkspaceProfilePolicy.FilterProjects(
                 portfolio.Projects,
                 _activeProfile);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deduped = new List<T>(projectedProjects.Count);
             foreach (var projectRef in projectedProjects)
             {
-                results.Add(LoadProject(projectRef, false));
-            }
-
-            // Dedup by canonical stable id: collapse only overviews that carry a REAL,
-            // stable id (i.e. not null/empty and not a sentinel prefix like "missing." or
-            // "invalid."). Sentinel/unstable ids are NEVER collapsed — each unconfigured
-            // project folder must always appear as its own distinct row, regardless of how
-            // many share the same shared-sentinel literal. This guards against data loss
-            // when many projects have no project.yml (all would compose to "missing.project"
-            // and, if collapsed, all but the first would vanish from the portfolio list).
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var deduped = new List<ProjectOverview>(results.Count);
-            foreach (var overview in results)
-            {
-                if (ProjectIdentity.IsUnstable(overview.Id) || seen.Add(overview.Id))
+                var project = load(projectRef);
+                var id = getId(project);
+                // Unconfigured folders can share a sentinel id; each still needs its own row.
+                if (ProjectIdentity.IsUnstable(id) || seen.Add(id))
                 {
-                    deduped.Add(overview);
+                    deduped.Add(project);
                 }
             }
 

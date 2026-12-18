@@ -3,12 +3,149 @@ using System.Windows;
 using System.Windows.Controls;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
+using ControlTower.Desktop.ViewModels;
 
 namespace ControlTower.Desktop.Tests;
 
 [Collection("Dialogs")]
 public sealed class LibraryWindowTests(DialogApplication app)
 {
+    private static AssetProjectChoice[] Projects() =>
+    [
+        new(new ProjectDefinition { Id = "missing" }),
+        new(new ProjectDefinition { Id = "local", Locations = { LocalPath = Path.GetTempPath() } }),
+        new(new ProjectDefinition
+        {
+            Id = "hybrid", Locations = { LocalPath = Path.GetTempPath(), SshTarget = "host.invalid:/repo" }
+        })
+    ];
+
+    [Fact]
+    public Task PushPreview_FailedRetryAndChangedProjectBothInvalidateThePlan() =>
+        app.RunAsync(() =>
+        {
+            var transfer = new Transfer();
+            var push = new PushAssetDialog(new() { Id = "guide" }, new() { DefaultTarget = "docs/{asset_id}" },
+                "", transfer, transfer, Projects());
+            Assert.Equal(1, push.ProjectComboBox.SelectedIndex);
+            Assert.False(((ComboBoxItem)push.ProjectComboBox.Items[0]).IsEnabled);
+            Assert.Equal(Path.Combine(Path.GetTempPath(), "docs", "guide"), push.ResolvedTargetText.Text);
+            Click(push.PreviewButton);
+            Assert.True(push.ApplyButton.IsEnabled);
+            transfer.FailPreview = true;
+            Click(push.PreviewButton);
+            Assert.Contains("Preview failed", push.StatusText.Text);
+            Assert.False(push.ApplyButton.IsEnabled);
+            Assert.Empty(push.ChangesGrid.Items);
+            Click(push.ApplyButton);
+            Assert.Empty(transfer.Applied);
+            transfer.FailPreview = false;
+            Click(push.PreviewButton);
+            push.ProjectComboBox.SelectedIndex = 2;
+            Assert.Contains("SFTP", push.ResolvedTargetText.Text);
+            Assert.Equal(Visibility.Visible, push.EmptyPreview.Visibility);
+            Assert.False(push.ApplyButton.IsEnabled);
+            Click(push.PreviewButton);
+            var modified = Assert.Single(push.ChangesGrid.Items.Cast<AssetChangeRow>(),
+                row => row.Source.Kind == FileChangeKind.Modified);
+            Assert.Contains("modified", modified.KindLabel);
+            modified.Apply = false;
+            Click(push.ApplyButton);
+            Assert.Equal("host.invalid:/repo", Assert.Single(transfer.Applied).TargetRoot);
+            Assert.False(transfer.Applied[0].Changes[1].Apply);
+            Assert.Equal("hybrid", Assert.Single(transfer.Audits).TargetProject);
+            push.Close();
+        });
+
+    [Fact]
+    public Task Pull_AfterChangingSource_ReportsSuccessfulCopyEvenWhenMetadataFails() =>
+        app.RunAsync(() =>
+        {
+            var transfer = new Transfer();
+            var pull = new PullAssetDialog(new() { Id = "guide", DefaultTargetOverride = "notes" },
+                new() { DefaultTarget = "unused" }, "", transfer, new Library(), transfer, Projects());
+            Click(pull.PreviewButton);
+            pull.ProjectComboBox.SelectedIndex = 2;
+            Assert.False(pull.ApplyButton.IsEnabled);
+            Assert.Empty(pull.ChangesGrid.Items);
+            Assert.Contains("notes", pull.ResolvedSourceText.Text);
+            Click(pull.PreviewButton);
+            var modified = Assert.Single(pull.ChangesGrid.Items.Cast<AssetChangeRow>(),
+                row => row.Source.Kind == FileChangeKind.Modified);
+            Assert.Contains("overwrite", modified.KindLabel);
+            Click(pull.ApplyButton);
+            Assert.True(pull.Pulled);
+            Assert.Contains("Metadata was not updated", pull.StatusText.Text);
+            Assert.Equal("host.invalid:/repo", Assert.Single(transfer.Applied).TargetRoot);
+            Assert.Equal("pull", Assert.Single(transfer.Audits).Action);
+            pull.Close();
+        });
+
+    [Fact]
+    public Task PushMany_OnlyPreselectsAvailableMatchingProjectsAndNeverOverwrites() =>
+        app.RunAsync(() =>
+        {
+            var transfer = new Transfer();
+            var many = new PushToManyDialog(new(), new(), "", transfer, transfer, Projects(), ["missing", "HYBRID"]);
+            Click(many.ApplyButton);
+            var plan = Assert.Single(transfer.Applied);
+            Assert.Equal("host.invalid:/repo", plan.TargetRoot);
+            Assert.Equal(new[] { true, false, false }, plan.Changes.Select(change => change.Apply));
+            Assert.Equal("hybrid", Assert.Single(transfer.Audits).TargetProject);
+            many.Close();
+        });
+
+    [Fact]
+    public Task Capture_ChangingFromLocalToSshClearsTheFolderAndRequiresRemoteInput() =>
+        app.RunAsync(() =>
+        {
+            var index = new LibraryIndex { AssetTypes = [new() { Id = "tool" }] };
+            var capture = new CaptureAssetDialog(index, null!, Projects(), "");
+            Assert.Equal(Path.GetTempPath(), capture.SourceFolderTextBox.Text);
+            Assert.True(capture.BrowseButton.IsEnabled);
+            Click(capture.CaptureButton);
+            Assert.Contains("Asset id", capture.StatusText.Text);
+            capture.ProjectComboBox.SelectedIndex = 2;
+            Assert.False(capture.BrowseButton.IsEnabled);
+            Assert.Empty(capture.SourceFolderTextBox.Text);
+            Click(capture.CaptureButton);
+            Assert.Contains("remote path", capture.StatusText.Text);
+            capture.Close();
+        });
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private sealed class Transfer : IAssetTransferService, IAuditLogger
+    {
+        public bool FailPreview { get; set; }
+        public List<AssetPushPlan> Applied { get; } = [];
+        public List<AuditEntry> Audits { get; } = [];
+
+        public AssetPushPlan PreparePush(LibraryAsset asset, AssetType type, string libraryRoot, string root,
+            IEnumerable<string>? includedFiles = null) =>
+            FailPreview ? throw new IOException("Unavailable") : new()
+            {
+                TargetRoot = root,
+                Changes =
+                [
+                    new() { Kind = FileChangeKind.New, Apply = true },
+                    new() { Kind = FileChangeKind.Modified, Apply = true },
+                    new() { Kind = FileChangeKind.Identical, Apply = true }
+                ]
+            };
+
+        public AssetPushPlan PreparePull(LibraryAsset asset, AssetType type, string libraryRoot, string root) =>
+            PreparePush(asset, type, libraryRoot, root);
+
+        public AssetPushResult ApplyPush(AssetPushPlan plan)
+        {
+            Applied.Add(plan);
+            return new AssetPushResult { Success = true, FilesWritten = 1 };
+        }
+
+        public void RecordPush(string root, AuditEntry entry) => Audits.Add(entry);
+    }
+
     [Fact]
     public Task Reload_ReplacesBlockedEntriesWithSortedGroupsAndClearsOldIssues() =>
         app.RunAsync(async () =>
