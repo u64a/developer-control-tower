@@ -28,6 +28,12 @@ namespace ControlTower.Desktop
         }
 
         public bool Confirmed { get; private set; }
+        internal Func<bool> BeforeLaunch { get; init; }
+
+        internal static string CurrentBuild(UpdateCheckResult result) =>
+            result.Provider == UpdateProviderKind.PackagedRelease
+                ? ValueOrUnknown(result.CurrentVersion)
+                : ShortSha(result.CurrentSha);
 
         private void ApplyResult()
         {
@@ -41,7 +47,7 @@ namespace ControlTower.Desktop
                 BranchText.Text = string.IsNullOrWhiteSpace(_result.Channel)
                     ? "(package default)"
                     : _result.Channel;
-                CurrentShaText.Text = ValueOrUnknown(_result.CurrentVersion);
+                CurrentShaText.Text = CurrentBuild(_result);
                 TargetShaText.Text = ValueOrUnknown(_result.TargetVersion);
                 BehindText.Text = string.IsNullOrWhiteSpace(_result.Artifact)
                     ? "(resolved by channel)"
@@ -56,7 +62,7 @@ namespace ControlTower.Desktop
                 BranchText.Text = string.IsNullOrWhiteSpace(_result.ConfiguredBranch)
                     ? "(not configured)"
                     : _result.ConfiguredBranch;
-                CurrentShaText.Text = ShortSha(_result.CurrentSha);
+                CurrentShaText.Text = CurrentBuild(_result);
                 TargetShaText.Text = ShortSha(_result.RemoteSha);
                 BehindText.Text = _result.CommitsBehind > 0
                     ? _result.CommitsBehind + " commit" + (_result.CommitsBehind == 1 ? "" : "s")
@@ -213,7 +219,7 @@ namespace ControlTower.Desktop
 
         private async void UpdateNowClick(object sender, RoutedEventArgs e)
         {
-            if (_result.Status != UpdateStatus.UpdateAvailable)
+            if (_result.Status != UpdateStatus.UpdateAvailable || BeforeLaunch?.Invoke() == false)
             {
                 return;
             }

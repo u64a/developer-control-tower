@@ -123,7 +123,7 @@
                              FontFamily="{StaticResource MonoFontFamily}"
                              SelectionChanged="StoreListBox_SelectionChanged" />
 
-                    <StackPanel Orientation="Horizontal" Margin="0,8,0,16">
+                    <StackPanel x:Name="StoreActions" Orientation="Horizontal" Margin="0,8,0,16">
                         <Button Content="Add local store" Click="AddLocalStoreClick" />
                         <Button Content="Add SSH store" Click="AddSshStoreClick" />
                         <Button Style="{StaticResource DestructiveButtonStyle}" Content="Remove" Click="RemoveStoreClick" />
@@ -149,7 +149,7 @@
                             </Grid.ColumnDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="Store ID" VerticalAlignment="Center" Margin="0,0,12,8" />
-                            <TextBox x:Name="StoreIdTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,8" />
+                            <TextBox x:Name="StoreIdTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,8" Text="{Binding Id, UpdateSourceTrigger=PropertyChanged}" />
 
                             <TextBlock Grid.Row="1" Grid.Column="0" Text="Root path" VerticalAlignment="Center" Margin="0,0,12,8" />
                             <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,0,8">
@@ -157,7 +157,7 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="StoreRootTextBox" Grid.Column="0" />
+                                <TextBox x:Name="StoreRootTextBox" Grid.Column="0" Text="{Binding Root, UpdateSourceTrigger=PropertyChanged}" />
                                 <Button x:Name="BrowseStoreRootButton"
                                         Grid.Column="1"
                                         Content="Browse..."
@@ -167,13 +167,13 @@
 
                             <!-- SSH-only fields -->
                             <TextBlock x:Name="HostLabel" Grid.Row="2" Grid.Column="0" Text="Host" VerticalAlignment="Center" Margin="0,0,12,8" Visibility="Collapsed" />
-                            <TextBox x:Name="StoreHostTextBox" Grid.Row="2" Grid.Column="1" Margin="0,0,0,8" Visibility="Collapsed" />
+                            <TextBox x:Name="StoreHostTextBox" Grid.Row="2" Grid.Column="1" Margin="0,0,0,8" Visibility="Collapsed" Text="{Binding Host, UpdateSourceTrigger=PropertyChanged}" />
 
                             <TextBlock x:Name="UserLabel" Grid.Row="3" Grid.Column="0" Text="User" VerticalAlignment="Center" Margin="0,0,12,8" Visibility="Collapsed" />
-                            <TextBox x:Name="StoreUserTextBox" Grid.Row="3" Grid.Column="1" Margin="0,0,0,8" Visibility="Collapsed" />
+                            <TextBox x:Name="StoreUserTextBox" Grid.Row="3" Grid.Column="1" Margin="0,0,0,8" Visibility="Collapsed" Text="{Binding User, UpdateSourceTrigger=PropertyChanged}" />
 
                             <TextBlock x:Name="PortLabel" Grid.Row="4" Grid.Column="0" Text="Port" VerticalAlignment="Center" Margin="0,0,12,8" Visibility="Collapsed" />
-                            <TextBox x:Name="StorePortTextBox" Grid.Row="4" Grid.Column="1" Margin="0,0,0,8" Text="22" Visibility="Collapsed" />
+                            <TextBox x:Name="StorePortTextBox" Grid.Row="4" Grid.Column="1" Margin="0,0,0,8" Text="{Binding PortText, UpdateSourceTrigger=PropertyChanged}" Visibility="Collapsed" />
 
                             <!-- Credential section (SSH only) -->
                             <StackPanel x:Name="CredentialPanel" Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,4,0,0" Visibility="Collapsed">
