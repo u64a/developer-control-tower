@@ -53,6 +53,27 @@ public class ArchiveStateStoreTests
     }
 
     [Fact]
+    public void Load_UsesRequestedProjectIdentityEvenIfAStateFileWasCopied()
+    {
+        var root = Directory.CreateTempSubdirectory("ct-state-");
+        try
+        {
+            var folder = root.CreateSubdirectory("archive-state");
+            File.WriteAllLines(Path.Combine(folder.FullName, "current.state"),
+                ["ProjectId=other", "PreviousArchivePaths=one|two", "LastError=note=kept", "AutoSyncEnabled=false"]);
+            var store = new ArchiveStateStore(root.FullName);
+            var state = store.Load("current");
+            Assert.Equal("current", state.ProjectId);
+            Assert.Equal(new[] { "one", "two" }, state.PreviousArchivePaths);
+            Assert.Equal("note=kept", state.LastError);
+            Assert.False(state.AutoSyncEnabled);
+            store.Save(state);
+            Assert.False(File.Exists(Path.Combine(folder.FullName, "other.state")));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Load_LegacyStateWithOldReleaseTag_DoesNotClaimCurrentReleaseWasChecked()
     {
         var root = Path.Combine(Path.GetTempPath(), "archive-state-legacy-" + Guid.NewGuid().ToString("N"));

@@ -14,6 +14,18 @@ public class SshStoreResolverTests
     private static RepoStore SshStore(string id, string host, string root, string user = "devuser") =>
         new() { Id = id, Type = "ssh", Host = host, Root = root, User = user };
 
+    [Theory]
+    [InlineData("host.invalid:/src/.")]
+    [InlineData("host.invalid:/src/..")]
+    [InlineData("DevUser@host.invalid:/src/repo")]
+    public void TryResolve_RequiresAChildFolderAndExactUser(string target)
+    {
+        Assert.False(SshStoreResolver.TryResolve(target, [SshStore("store", "host.invalid", "/src")],
+            out var id, out var folder));
+        Assert.Empty(id);
+        Assert.Empty(folder);
+    }
+
     // ---- ADR-010 case 1: Exact match, single SSH store, Windows path ------
 
     [Fact]

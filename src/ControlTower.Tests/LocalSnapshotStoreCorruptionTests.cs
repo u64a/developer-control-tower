@@ -33,6 +33,17 @@ public class LocalSnapshotStoreCorruptionTests : IDisposable
     }
 
     [Fact]
+    public void Load_MisCasedRequiredKeyCannotSilentlyDefaultToClean()
+    {
+        _store.Save("project", new RepoSnapshot { IsDirty = true });
+        var path = FilePath("project");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("IsDirty=", "isdirty="));
+
+        Assert.Null(_store.Load("project", out var issues));
+        Assert.Contains("missing: IsDirty", Assert.Single(issues).Message);
+    }
+
+    [Fact]
     public void Load_RoundTrip_Succeeds()
     {
         var snap = new RepoSnapshot

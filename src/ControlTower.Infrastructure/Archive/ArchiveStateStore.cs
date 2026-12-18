@@ -65,81 +65,90 @@ namespace ControlTower.Infrastructure.Archive
                     continue;
                 }
 
-                var key = line.Substring(0, index);
-                var value = line.Substring(index + 1);
-
-                switch (key)
-                {
-                    case "ProjectId":
-                        state.ProjectId = value;
-                        break;
-                    case "ArchivePath":
-                        state.ArchivePath = value;
-                        break;
-                    case "PreviousArchivePaths":
-                        foreach (var archivePath in value.Split('|', StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            state.PreviousArchivePaths.Add(archivePath);
-                        }
-                        break;
-                    case "LastSyncedUtc":
-                        state.LastSyncedUtc = ParseDate(value);
-                        break;
-                    case "LastSyncedCommitSha":
-                        state.LastSyncedCommitSha = value;
-                        break;
-                    case "UpstreamStatus":
-                        if (Enum.TryParse<ArchiveUpstreamStatus>(value, out var upstream))
-                        {
-                            state.UpstreamStatus = upstream;
-                        }
-                        break;
-                    case "LastError":
-                        state.LastError = value;
-                        break;
-                    case "AutoSyncEnabled":
-                        state.AutoSyncEnabled = !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
-                        break;
-                    case "LastReleaseTag":
-                        state.LastReleaseTag = value;
-                        break;
-                    case "ReleaseStatus":
-                        if (Enum.TryParse<ArchiveReleaseStatus>(value, out var releaseStatus))
-                        {
-                            state.ReleaseStatus = releaseStatus;
-                        }
-                        break;
-                    case "LastReleaseIntegrity":
-                        if (Enum.TryParse<ArchiveReleaseIntegrity>(value, out var integrity))
-                        {
-                            state.LastReleaseIntegrity = integrity;
-                        }
-                        break;
-                    case "LastReleaseCapturedUtc":
-                        state.LastReleaseCapturedUtc = ParseDate(value);
-                        break;
-                    case "LastReleaseDirectoryName":
-                        state.LastReleaseDirectoryName = value;
-                        break;
-                    case "LastReleaseAssetNames":
-                        foreach (var assetName in value.Split('|', StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            state.LastReleaseAssetNames.Add(assetName);
-                        }
-                        break;
-                    case "LastReleaseError":
-                        state.LastReleaseError = value;
-                        break;
-                    case "UpstreamFullName":
-                        state.UpstreamFullName = value;
-                        break;
-                    case "SourceSelectionNote":
-                        state.SourceSelectionNote = value;
-                        break;
-                }
+                ApplyField(state, line.Substring(0, index), line.Substring(index + 1));
             }
 
             return state;
+        }
+
+        private static void ApplyField(ArchiveRepoState state, string key, string value)
+        {
+            switch (key)
+            {
+                case "ArchivePath":
+                    state.ArchivePath = value;
+                    break;
+                case "PreviousArchivePaths":
+                    foreach (var archivePath in value.Split('|', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        state.PreviousArchivePaths.Add(archivePath);
+                    }
+                    break;
+                case "LastSyncedUtc":
+                    state.LastSyncedUtc = ParseDate(value);
+                    break;
+                case "LastSyncedCommitSha":
+                    state.LastSyncedCommitSha = value;
+                    break;
+                case "UpstreamStatus":
+                    if (Enum.TryParse<ArchiveUpstreamStatus>(value, out var upstream))
+                    {
+                        state.UpstreamStatus = upstream;
+                    }
+                    break;
+                case "LastError":
+                    state.LastError = value;
+                    break;
+                case "AutoSyncEnabled":
+                    state.AutoSyncEnabled = !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
+                    break;
+                case "UpstreamFullName":
+                    state.UpstreamFullName = value;
+                    break;
+                case "SourceSelectionNote":
+                    state.SourceSelectionNote = value;
+                    break;
+                default:
+                    ApplyReleaseField(state, key, value);
+                    break;
+            }
+        }
+
+        private static void ApplyReleaseField(ArchiveRepoState state, string key, string value)
+        {
+            switch (key)
+            {
+                case "LastReleaseTag":
+                    state.LastReleaseTag = value;
+                    break;
+                case "ReleaseStatus":
+                    if (Enum.TryParse<ArchiveReleaseStatus>(value, out var releaseStatus))
+                    {
+                        state.ReleaseStatus = releaseStatus;
+                    }
+                    break;
+                case "LastReleaseIntegrity":
+                    if (Enum.TryParse<ArchiveReleaseIntegrity>(value, out var integrity))
+                    {
+                        state.LastReleaseIntegrity = integrity;
+                    }
+                    break;
+                case "LastReleaseCapturedUtc":
+                    state.LastReleaseCapturedUtc = ParseDate(value);
+                    break;
+                case "LastReleaseDirectoryName":
+                    state.LastReleaseDirectoryName = value;
+                    break;
+                case "LastReleaseAssetNames":
+                    foreach (var assetName in value.Split('|', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        state.LastReleaseAssetNames.Add(assetName);
+                    }
+                    break;
+                case "LastReleaseError":
+                    state.LastReleaseError = value;
+                    break;
+            }
         }
 
         public void Save(ArchiveRepoState state)

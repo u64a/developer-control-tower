@@ -88,7 +88,7 @@ namespace ControlTower.Infrastructure.Cache
             var snapshot = new RepoSnapshot();
             var originWasRedacted = false;
             var cleanLegacyOrigin = false;
-            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             var corruptFields = new List<string>();
 
             for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
@@ -106,94 +106,10 @@ namespace ControlTower.Infrastructure.Cache
                     continue;
                 }
 
-                string key;
-                string value;
-                try
-                {
-                    key = line.Substring(0, index);
-                    value = line.Substring(index + 1);
-                }
-                catch (Exception)
-                {
-                    corruptFields.Add("line " + (lineIndex + 1) + " (truncated)");
-                    continue;
-                }
-
+                var key = line.Substring(0, index);
+                var value = line.Substring(index + 1);
                 seenKeys.Add(key);
-
-                if (key == "RepoPath")
-                {
-                    snapshot.RepoPath = value;
-                }
-                else if (key == "IsAvailable")
-                {
-                    if (!TryParseBool(value, out var available))
-                    {
-                        corruptFields.Add("IsAvailable");
-                        continue;
-                    }
-                    snapshot.IsAvailable = available;
-                }
-                else if (key == "Branch")
-                {
-                    snapshot.Branch = value;
-                }
-                else if (key == "IsDirty")
-                {
-                    if (!TryParseBool(value, out var dirty))
-                    {
-                        corruptFields.Add("IsDirty");
-                        continue;
-                    }
-                    snapshot.IsDirty = dirty;
-                }
-                else if (key == "HasUpstream")
-                {
-                    if (!TryParseBool(value, out var upstream))
-                    {
-                        corruptFields.Add("HasUpstream");
-                        continue;
-                    }
-                    snapshot.HasUpstream = upstream;
-                }
-                else if (key == "AheadBy")
-                {
-                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-                    {
-                        corruptFields.Add("AheadBy");
-                        continue;
-                    }
-                    snapshot.AheadBy = parsed;
-                }
-                else if (key == "BehindBy")
-                {
-                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-                    {
-                        corruptFields.Add("BehindBy");
-                        continue;
-                    }
-                    snapshot.BehindBy = parsed;
-                }
-                else if (key == "LastCommitUtc")
-                {
-                    if (string.IsNullOrEmpty(value))
-                    {
-                        snapshot.LastCommitUtc = null;
-                    }
-                    else if (DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
-                    {
-                        snapshot.LastCommitUtc = parsed;
-                    }
-                    else
-                    {
-                        corruptFields.Add("LastCommitUtc");
-                    }
-                }
-                else if (key == "StatusMessage")
-                {
-                    snapshot.StatusMessage = value;
-                }
-                else if (key == "OriginUrl")
+                if (key == "OriginUrl")
                 {
                     snapshot.OriginUrl = value;
                     cleanLegacyOrigin |= snapshot.OriginHasCredentials || snapshot.OriginUrl != value.Trim();
@@ -204,6 +120,10 @@ namespace ControlTower.Infrastructure.Cache
                     {
                         corruptFields.Add(key);
                     }
+                }
+                else if (!TryApplyField(snapshot, key, value))
+                {
+                    corruptFields.Add(key);
                 }
             }
 
@@ -253,6 +173,41 @@ namespace ControlTower.Infrastructure.Cache
             }
 
             return snapshot;
+        }
+
+        private static bool TryApplyField(RepoSnapshot snapshot, string key, string value)
+        {
+            switch (key)
+            {
+                case "RepoPath": snapshot.RepoPath = value; break;
+                case "Branch": snapshot.Branch = value; break;
+                case "StatusMessage": snapshot.StatusMessage = value; break;
+                case "IsAvailable":
+                    if (!TryParseBool(value, out var available)) return false;
+                    snapshot.IsAvailable = available;
+                    break;
+                case "IsDirty":
+                    if (!TryParseBool(value, out var dirty)) return false;
+                    snapshot.IsDirty = dirty;
+                    break;
+                case "HasUpstream":
+                    if (!TryParseBool(value, out var upstream)) return false;
+                    snapshot.HasUpstream = upstream;
+                    break;
+                case "AheadBy":
+                case "BehindBy":
+                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count)) return false;
+                    if (key == "AheadBy") snapshot.AheadBy = count;
+                    else snapshot.BehindBy = count;
+                    break;
+                case "LastCommitUtc":
+                    if (value.Length == 0) snapshot.LastCommitUtc = null;
+                    else if (DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var date))
+                        snapshot.LastCommitUtc = date;
+                    else return false;
+                    break;
+            }
+            return true;
         }
 
         public void Save(string projectId, RepoSnapshot snapshot)
