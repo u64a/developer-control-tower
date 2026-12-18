@@ -138,8 +138,7 @@ namespace ControlTower.Infrastructure.Registration
             return ProjectCreationResult.Ok(projectId, localPath, "Project created in local store.");
         }
 
-        private ProjectCreationResult CreateSshProject(
-            RepoStore store, string projectId, string folder, ProjectCreationRequest request)
+        private static ProjectCreationResult ValidateSshStore(RepoStore store)
         {
             // Fail-safe: reject ambiguous User/Host before any remote mutation.
             // '@' in User or ':' in Host would make the persisted "user@host:path"
@@ -185,6 +184,15 @@ namespace ControlTower.Infrastructure.Registration
                     $"Store '{store.Id}' has an invalid Host (must be at least 2 characters). " +
                     "Configure a valid hostname or IP address.");
             }
+
+            return null;
+        }
+
+        private ProjectCreationResult CreateSshProject(
+            RepoStore store, string projectId, string folder, ProjectCreationRequest request)
+        {
+            var invalid = ValidateSshStore(store);
+            if (invalid != null) return invalid;
 
             var password = string.Empty;
             if (!string.IsNullOrWhiteSpace(store.CredentialTarget))

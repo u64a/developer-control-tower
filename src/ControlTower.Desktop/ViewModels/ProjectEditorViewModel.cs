@@ -46,6 +46,29 @@ namespace ControlTower.Desktop.ViewModels
         public string MissingStoreId { get; }
         public bool IsSaving { get; private set; }
 
+        internal static (ProjectCreationRequest Request, string SshHint) ForEdit(ProjectOverview project)
+        {
+            var request = new ProjectCreationRequest
+            {
+                ProjectId = project.Id,
+                DisplayName = project.DisplayName,
+                Summary = project.Summary,
+                LifecycleState = string.IsNullOrWhiteSpace(project.LifecycleState) ? "active" : project.LifecycleState,
+                StoreId = project.StoreId ?? string.Empty,
+                Folder = project.Folder ?? string.Empty,
+                GitHubUrl = project.GitHubUrl ?? string.Empty,
+                AdoUrl = project.AdoUrl ?? string.Empty,
+                Group = string.Equals(project.Group, "Ungrouped", StringComparison.OrdinalIgnoreCase)
+                    ? string.Empty : project.Group ?? string.Empty
+            };
+            var unmatched = string.IsNullOrWhiteSpace(request.StoreId) &&
+                !string.Equals(project.SshTarget, "Not configured", StringComparison.OrdinalIgnoreCase);
+            return (request, unmatched ? project.SshTarget : null);
+        }
+
+        internal string PreviewFolder(string folder, string displayName) =>
+            string.IsNullOrWhiteSpace(folder) ? ProjectIdentity.Resolve(_projectId, displayName) : folder.Trim();
+
         public async Task<ProjectCreationResult> SaveAsync(ProjectCreationRequest request)
         {
             if (IsSaving) return ProjectCreationResult.Fail("Save already in progress.");

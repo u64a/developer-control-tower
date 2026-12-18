@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using ControlTower.Core.Contracts;
@@ -44,8 +45,6 @@ namespace ControlTower.Desktop
 
             if (existingRequest != null)
             {
-                CreationRequest = existingRequest;
-
                 DialogTitleTextBlock.Text = "Edit project";
                 DialogSubtitleTextBlock.Text = "Update the project metadata.";
                 SaveButtonTextBlock.Text = "Update";
@@ -116,29 +115,13 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var folder = (FolderNameTextBox.Text ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(folder))
-            {
-                // Derive from display name
-                folder = ProjectIdentity.Slug(DisplayNameTextBox.Text);
-            }
-
-            if (string.IsNullOrWhiteSpace(folder))
-            {
-                ResolvedPathText.Text = $"Will be created in: {store.Root}";
-                return;
-            }
-
-            if (store.IsSsh)
-            {
-                ResolvedPathText.Text = $"Will be at: {store.Host}:{store.Root}\\{folder}";
-                StoreHintText.Text = $"SSH remote — {store.User}@{store.Host}";
-            }
-            else
-            {
-                ResolvedPathText.Text = $"Will be at: {store.Root}\\{folder}";
-                StoreHintText.Text = "Local store";
-            }
+            var folder = _editor.PreviewFolder(FolderNameTextBox.Text, DisplayNameTextBox.Text);
+            var root = store.IsSsh ? $"{store.Host}:{store.Root}" : store.Root;
+            var separator = store.IsSsh && store.Root.StartsWith('/') ? "/" : "\\";
+            StoreHintText.Text = store.IsSsh ? $"SSH remote — {store.User}@{store.Host}" : "Local store";
+            ResolvedPathText.Text = folder.Length == 0
+                ? $"Will be created in: {root}"
+                : $"Will be at: {root.TrimEnd('/', '\\')}{separator}{folder}";
         }
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -148,6 +131,12 @@ namespace ControlTower.Desktop
         }
 
         private async void SaveClick(object sender, RoutedEventArgs e)
+        {
+            await SaveAsync();
+            if (Created) DialogResult = true;
+        }
+
+        internal async Task SaveAsync()
         {
             if (_editor.IsSaving) return;
             if (_editor.HasUnresolvedSsh)
@@ -214,8 +203,6 @@ namespace ControlTower.Desktop
                 CreationRequest = request;
                 CreationRequest.ProjectId = result.ProjectId;
                 Created = true;
-                DialogResult = true;
-                Close();
             }
             else
             {

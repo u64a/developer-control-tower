@@ -4,8 +4,70 @@ using ControlTower.Desktop.ViewModels;
 
 namespace ControlTower.Desktop.Tests;
 
-public sealed class ProjectEditorViewModelTests
+[Collection("Dialogs")]
+public sealed class ProjectEditorViewModelTests(DialogApplication app)
 {
+    [Fact]
+    public Task Edit_RenamePreservesImplicitFolderAndRetryPublishesOnlyTheSavedRequest() =>
+        app.RunAsync(async () =>
+        {
+            var (request, hint) = ProjectEditorViewModel.ForEdit(new ProjectOverview
+            {
+                Id = "stable", DisplayName = "Original", StoreId = "Remote", SshTarget = "host.invalid:/src/stable",
+                LifecycleState = "parked", Group = "Ungrouped", GitHubUrl = "https://github.com/example/project"
+            });
+            Assert.Null(hint);
+            var dialog = new AddProjectWindow(new Creation(),
+                [new() { Id = "local" }, new() { Id = "remote", Type = "ssh", Host = "host.invalid", Root = "/src/" }],
+                request, ["Group"], hint);
+            Assert.Equal(1, dialog.StoreComboBox.SelectedIndex);
+            dialog.DisplayNameTextBox.Text = " Renamed ";
+            Assert.EndsWith("host.invalid:/src/stable", dialog.ResolvedPathText.Text);
+            await dialog.SaveAsync();
+            Assert.Null(dialog.CreationRequest);
+            Assert.False(dialog.Created);
+            Assert.Contains("unavailable", dialog.StatusText.Text);
+            Assert.True(dialog.IsEnabled);
+            await dialog.SaveAsync();
+            Assert.True(dialog.Created);
+            Assert.NotNull(dialog.CreationRequest);
+            Assert.Equal("stable", dialog.CreationRequest.ProjectId);
+            Assert.Equal("Renamed", dialog.CreationRequest.DisplayName);
+            Assert.Equal("parked", dialog.CreationRequest.LifecycleState);
+            Assert.Empty(dialog.CreationRequest.Group);
+            Assert.Equal(request.GitHubUrl, dialog.CreationRequest.GitHubUrl);
+            Assert.Equal("Original", request.DisplayName);
+            dialog.Close();
+        });
+
+    [Theory]
+    [InlineData("", "Not configured", true)]
+    [InlineData("", "host.invalid:/src/repo", false)]
+    [InlineData("gone", "Not configured", false)]
+    public Task Edit_OnlyLocalProjectWithoutStoreFallsBackToLocal(string store, string target, bool enabled) =>
+        app.RunAsync(() =>
+        {
+            var (request, hint) = ProjectEditorViewModel.ForEdit(new ProjectOverview
+                { Id = "repo", StoreId = store, SshTarget = target, DisplayName = "Repo" });
+            var dialog = new AddProjectWindow(new Creation(), [new() { Id = "local", Root = "repo-root" }],
+                request, sshTargetHint: hint);
+            Assert.Equal(enabled, dialog.StoreComboBox.IsEnabled);
+            Assert.Equal(enabled ? 0 : -1, dialog.StoreComboBox.SelectedIndex);
+            dialog.Close();
+        });
+
+    [Fact]
+    public Task Add_PreviewsDerivedAndExplicitFolders() =>
+        app.RunAsync(() =>
+        {
+            var dialog = new AddProjectWindow(new Creation(), [new() { Id = "local", Root = "repo-root" }]);
+            dialog.DisplayNameTextBox.Text = "New project";
+            Assert.EndsWith(@"repo-root\new-project", dialog.ResolvedPathText.Text);
+            dialog.FolderNameTextBox.Text = "custom";
+            Assert.EndsWith(@"repo-root\custom", dialog.ResolvedPathText.Text);
+            dialog.Close();
+        });
+
     [Theory]
     [InlineData("", "user@host:repo")]
     [InlineData("removed", "")]
@@ -22,7 +84,7 @@ public sealed class ProjectEditorViewModelTests
 
     [Fact]
     public Task Save_OffDispatcherBlocksDuplicateAndRecoversFromFailure() =>
-        StaDispatcher.RunAsync(async () =>
+        app.RunAsync(async () =>
         {
             using var release = new ManualResetEventSlim();
             var service = new Creation { Release = release };

@@ -430,7 +430,7 @@ namespace ControlTower.Desktop
             dialog.Owner = this;
 
             var result = dialog.ShowDialog();
-            var sessionRebuilt = false;
+            var saved = result == true && dialog.Saved;
             if (result == true && dialog.UninstallLaunched)
             {
                 AppLogger.Info(
@@ -440,7 +440,7 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            if (result == true && dialog.Saved)
+            if (saved)
             {
                 var writer = new SettingsWriter();
                 writer.Write(
@@ -458,29 +458,20 @@ namespace ControlTower.Desktop
                     Application.Current.Shutdown();
                     return;
                 }
-
-                ApplySession(_root.BuildSession());
-                HookUpdateChip();
-                sessionRebuilt = true;
-                if (_updateOptions.AutoCheckOnLaunch)
-                {
-                    _ = _viewModel.RunBackgroundUpdateCheckAsync(_ctsExit.Token);
-                }
             }
 
-            if (dialog.ProfileStateMutated && !sessionRebuilt)
+            if (saved || dialog.ProfileStateMutated)
             {
                 ApplySession(_root.BuildSession());
                 HookUpdateChip();
-                sessionRebuilt = true;
+                if (saved && _updateOptions.AutoCheckOnLaunch)
+                    _ = _viewModel.RunBackgroundUpdateCheckAsync(_ctsExit.Token);
             }
 
             // Refresh the main project list whenever Settings altered the
             // portfolio — either via Save (store/library changes) or via the
             // Restore / Scan sub-dialogs registering new projects.
-            if ((result == true && dialog.Saved) ||
-                dialog.PortfolioMutated ||
-                dialog.ProfileStateMutated)
+            if (saved || dialog.PortfolioMutated || dialog.ProfileStateMutated)
             {
                 await _viewModel.LoadAsync();
                 SurfaceSettingsIssues();
@@ -505,69 +496,73 @@ namespace ControlTower.Desktop
             var result = dialog.ShowDialog();
             if (result == true && dialog.Created)
             {
-                var activeProfile = _session.ProfileState.ActiveProfile;
-                var membership = _session.ProfileManager.IncludeRegisteredProject(
-                    activeProfile, dialog.CreationRequest.ProjectId);
-                if (membership.MembershipError != null)
+                await IncludeAddedProjectAsync(dialog.CreationRequest.ProjectId);
+            }
+        }
+
+        private async Task IncludeAddedProjectAsync(string projectId)
+        {
+            var membership = _session.ProfileManager.IncludeRegisteredProject(
+                _session.ProfileState.ActiveProfile, projectId);
+            if (membership.MembershipError != null)
+            {
+                var fallbackError = string.Empty;
+                if (membership.FallbackError != null)
                 {
-                    var fallbackError = string.Empty;
-                    if (membership.FallbackError != null)
-                    {
-                        fallbackError = Environment.NewLine + Environment.NewLine +
-                            "The machine-local fallback selection could not be saved: " +
-                            membership.FallbackError;
-                    }
-
-                    var showingAllProjects = false;
-                    try
-                    {
-                        await RebuildSessionAsync(forceAllProjects: true);
-                        showingAllProjects = true;
-                    }
-                    catch (Exception reloadException)
-                    {
-                        fallbackError += Environment.NewLine + Environment.NewLine +
-                            "The portfolio could not be reloaded: " +
-                            reloadException.Message;
-                    }
-
-                    MessageBox.Show(
-                        this,
-                        "The project was registered, but its active-profile membership " +
-                        "could not be saved. " +
-                        (showingAllProjects
-                            ? "The current session has switched to All projects so the new project remains visible."
-                            : "The fallback reload also failed; the project remains in the canonical portfolio and is available in Manage profiles.") +
-                        Environment.NewLine + Environment.NewLine +
-                        membership.MembershipError +
-                        fallbackError,
-                        "Project Added - Profile Update Failed",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
-                    return;
+                    fallbackError = Environment.NewLine + Environment.NewLine +
+                        "The machine-local fallback selection could not be saved: " +
+                        membership.FallbackError;
                 }
 
+                var showingAllProjects = false;
                 try
                 {
-                    if (membership.Changed)
-                    {
-                        await RebuildSessionAsync();
-                    }
-                    else
-                    {
-                        await _viewModel.LoadAsync();
-                    }
+                    await RebuildSessionAsync(forceAllProjects: true);
+                    showingAllProjects = true;
                 }
-                catch (Exception ex)
+                catch (Exception reloadException)
                 {
-                    MessageBox.Show(
-                        this,
-                        "The project and its profile membership were saved, but the portfolio " +
-                        "could not be reloaded: " + ex.Message,
-                        "Project Added",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Error);
+                    fallbackError += Environment.NewLine + Environment.NewLine +
+                        "The portfolio could not be reloaded: " +
+                        reloadException.Message;
                 }
+
+                MessageBox.Show(
+                    this,
+                    "The project was registered, but its active-profile membership " +
+                    "could not be saved. " +
+                    (showingAllProjects
+                        ? "The current session has switched to All projects so the new project remains visible."
+                        : "The fallback reload also failed; the project remains in the canonical portfolio and is available in Manage profiles.") +
+                    Environment.NewLine + Environment.NewLine +
+                    membership.MembershipError +
+                    fallbackError,
+                    "Project Added - Profile Update Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                if (membership.Changed)
+                {
+                    await RebuildSessionAsync();
+                }
+                else
+                {
+                    await _viewModel.LoadAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    this,
+                    "The project and its profile membership were saved, but the portfolio " +
+                    "could not be reloaded: " + ex.Message,
+                    "Project Added",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
             }
         }
 
@@ -583,29 +578,8 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var editRequest = new ProjectCreationRequest
-            {
-                ProjectId = selected.Id,
-                DisplayName = selected.DisplayName,
-                Summary = selected.Summary,
-                LifecycleState = string.IsNullOrWhiteSpace(selected.LifecycleState) ? "active" : selected.LifecycleState,
-                StoreId = selected.StoreId ?? string.Empty,
-                Folder = selected.Folder ?? string.Empty,
-                GitHubUrl = selected.GitHubUrl ?? string.Empty,
-                AdoUrl = selected.AdoUrl ?? string.Empty,
-                Group = string.Equals(selected.Group, "Ungrouped", StringComparison.OrdinalIgnoreCase) ? string.Empty : (selected.Group ?? string.Empty)
-            };
-
-            var dialog = new AddProjectWindow(_creationService, _currentStores, editRequest, _viewModel.KnownGroups,
-                // Pass the SSH target so AddProjectWindow can warn when the SSH location was
-                // not matched to any configured store (service layer returned empty StoreId).
-                // Only set when StoreId is empty and SshTarget is a real value — "Not configured"
-                // is the sentinel for local/non-SSH projects and must not trigger the guard.
-                sshTargetHint: string.IsNullOrWhiteSpace(editRequest.StoreId)
-                    && !string.IsNullOrWhiteSpace(selected.SshTarget)
-                    && !string.Equals(selected.SshTarget, "Not configured", StringComparison.OrdinalIgnoreCase)
-                    ? selected.SshTarget
-                    : null);
+            var (editRequest, sshHint) = ProjectEditorViewModel.ForEdit(selected);
+            var dialog = new AddProjectWindow(_creationService, _currentStores, editRequest, _viewModel.KnownGroups, sshHint);
             dialog.Owner = this;
 
             var result = dialog.ShowDialog();
