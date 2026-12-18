@@ -183,11 +183,17 @@ namespace ControlTower.Infrastructure.Archive
                     state.LastSyncedCommitSha);
             }
 
+            return await SyncPreparedArchiveAsync(
+                request, state, archiveStorageRoot, archivePath, progress, ct).ConfigureAwait(false);
+        }
+
+        private async Task<ArchiveSyncResult> SyncPreparedArchiveAsync(
+            ArchiveSyncRequest request, ArchiveRepoState state, string archiveStorageRoot,
+            string archivePath, IProgress<string>? progress, CancellationToken ct)
+        {
             try
             {
                 var isNewClone = !Directory.Exists(Path.Combine(archivePath, ".git"));
-                string? commitSha;
-
                 if (isNewClone)
                 {
                     progress?.Report("Cloning: " + request.ProjectId);
@@ -202,133 +208,24 @@ namespace ControlTower.Infrastructure.Archive
                         _stateStore.Save(state);
                         return new ArchiveSyncResult(request.ProjectId, ArchiveSyncStatus.Failed, cloneResult.Message, null);
                     }
-
-                    commitSha = cloneResult.CommitSha;
                 }
 
-                if (!TryRevalidateArchiveDestination(
-                        request,
-                        archiveStorageRoot,
-                        request.ProjectId,
-                        archivePath,
-                        out archivePathError))
+                var claimError = await ClaimArchiveAsync(
+                    request, archiveStorageRoot, archivePath, isNewClone, ct).ConfigureAwait(false);
+                if (claimError != null)
                 {
-                    state.LastError = archivePathError;
+                    state.LastError = claimError;
                     _stateStore.Save(state);
                     return new ArchiveSyncResult(
-                        request.ProjectId,
-                        ArchiveSyncStatus.Failed,
-                        archivePathError,
-                        state.LastSyncedCommitSha);
+                        request.ProjectId, ArchiveSyncStatus.Failed, claimError, state.LastSyncedCommitSha);
                 }
 
-                if (!isNewClone)
-                {
-                    var originError = await ValidateArchiveOriginAsync(
-                        archivePath,
-                        request.RemoteUrl,
-                        ct).ConfigureAwait(false);
-                    if (originError != null)
-                    {
-                        state.LastError = originError;
-                        _stateStore.Save(state);
-                        return new ArchiveSyncResult(
-                            request.ProjectId,
-                            ArchiveSyncStatus.Failed,
-                            originError,
-                            state.LastSyncedCommitSha);
-                    }
-                }
-
-                if (!TryWriteOwnerMarker(
-                        archivePath,
-                        request.ProjectId,
-                        GetRemoteIdentity(request.RemoteUrl),
-                        out var markerError))
-                {
-                    state.LastError = markerError;
-                    _stateStore.Save(state);
-                    return new ArchiveSyncResult(
-                        request.ProjectId,
-                        ArchiveSyncStatus.Failed,
-                        markerError,
-                        state.LastSyncedCommitSha);
-                }
-
-                if (!TryRevalidateArchiveDestination(
-                        request,
-                        archiveStorageRoot,
-                        request.ProjectId,
-                        archivePath,
-                        out archivePathError))
-                {
-                    state.LastError = archivePathError;
-                    _stateStore.Save(state);
-                    return new ArchiveSyncResult(
-                        request.ProjectId,
-                        ArchiveSyncStatus.Failed,
-                        archivePathError,
-                        state.LastSyncedCommitSha);
-                }
-
-                // A fork publishing its own builds is authoritative for both
-                // source and releases. Release-less forks track an available root.
                 progress?.Report("Checking upstream: " + request.ProjectId);
-                ArchiveUpstreamRepo? resolvedUpstream = null;
-                ArchiveUpstreamRepo? upstream = null;
-                ArchiveReleaseInfo? selectedRelease = null;
-                var sourceSelectionNote = string.Empty;
-                const string unavailableUpstreamNote =
-                    "Original upstream is unavailable; using the reachable configured fork source instead.";
+                ArchiveSource source;
                 try
                 {
-                    resolvedUpstream = await _releaseClient.ResolveUpstreamAsync(request.RemoteUrl, ct).ConfigureAwait(false);
-                    upstream = resolvedUpstream;
-                    if (resolvedUpstream != null)
-                    {
-                        progress?.Report("Checking fork release: " + request.ProjectId);
-                        selectedRelease = await _releaseClient
-                            .GetLatestReleaseAsync(request.RemoteUrl, ct)
-                            .ConfigureAwait(false);
-                        if (selectedRelease != null)
-                        {
-                            upstream = null;
-                            sourceSelectionNote = "Using the configured fork source and its own published release.";
-                        }
-                        else
-                        {
-                            try
-                            {
-                                selectedRelease = await _releaseClient
-                                    .GetLatestReleaseAsync(resolvedUpstream.CloneUrl, ct)
-                                    .ConfigureAwait(false);
-                                var (rootReachable, rootUnavailable, rootMessage) = await CheckRemoteAsync(
-                                    resolvedUpstream.CloneUrl, archiveStorageRoot, ct).ConfigureAwait(false);
-                                ct.ThrowIfCancellationRequested();
-                                if (!rootReachable)
-                                {
-                                    if (!rootUnavailable)
-                                    {
-                                        throw new HttpRequestException(
-                                            "Could not verify the original upstream: " + rootMessage);
-                                    }
-
-                                    upstream = null;
-                                    selectedRelease = null;
-                                    sourceSelectionNote = unavailableUpstreamNote;
-                                }
-                            }
-                            catch (HttpRequestException ex) when (
-                                ex.StatusCode == HttpStatusCode.NotFound ||
-                                ex.StatusCode == HttpStatusCode.Gone ||
-                                ex.StatusCode == HttpStatusCode.UnavailableForLegalReasons)
-                            {
-                                upstream = null;
-                                selectedRelease = null;
-                                sourceSelectionNote = unavailableUpstreamNote;
-                            }
-                        }
-                    }
+                    source = await SelectSourceAsync(request, archiveStorageRoot, progress, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -344,7 +241,7 @@ namespace ControlTower.Infrastructure.Archive
                         archiveStorageRoot,
                         request.ProjectId,
                         archivePath,
-                        out archivePathError))
+                        out var archivePathError))
                 {
                     state.LastError = archivePathError;
                     _stateStore.Save(state);
@@ -355,7 +252,7 @@ namespace ControlTower.Infrastructure.Archive
                         state.LastSyncedCommitSha);
                 }
 
-                if (upstream != null)
+                if (source.Upstream is { } upstream)
                 {
                     progress?.Report("Syncing upstream/" + upstream.DefaultBranch + ": " + request.ProjectId);
                     var (upstreamMessage, upstreamUnavailable) = await FetchAndTrackUpstreamAsync(
@@ -370,13 +267,11 @@ namespace ControlTower.Infrastructure.Archive
                             return new ArchiveSyncResult(request.ProjectId, ArchiveSyncStatus.Failed, upstreamMessage, state.LastSyncedCommitSha);
                         }
 
-                        upstream = null;
-                        selectedRelease = null;
-                        sourceSelectionNote = unavailableUpstreamNote;
+                        source = ArchiveSource.ForkFallback;
                     }
                 }
 
-                if (upstream == null && !isNewClone)
+                if (source.Upstream == null && !isNewClone)
                 {
                     progress?.Report("Syncing: " + request.ProjectId);
                     var updateMessage = await FetchAndFastForwardAsync(archivePath, ct).ConfigureAwait(false);
@@ -389,70 +284,8 @@ namespace ControlTower.Infrastructure.Archive
                     }
                 }
 
-                commitSha = await ResolveHeadShaAsync(archivePath, ct).ConfigureAwait(false);
-                var selectedUpstreamFullName = upstream?.FullName ?? string.Empty;
-                var allowCachedCapture = string.Equals(
-                    state.UpstreamFullName ?? string.Empty,
-                    selectedUpstreamFullName,
-                    StringComparison.OrdinalIgnoreCase);
-                state.ArchivePath = archivePath;
-                state.UpstreamStatus = ArchiveUpstreamStatus.Reachable;
-                state.LastSyncedUtc = DateTime.UtcNow;
-                state.LastSyncedCommitSha = commitSha ?? state.LastSyncedCommitSha;
-                state.LastError = string.Empty;
-                state.UpstreamFullName = selectedUpstreamFullName;
-                state.SourceSelectionNote = sourceSelectionNote;
-
-                // Capture from the selected tracking source, reusing release
-                // metadata and confirmed absence from source selection.
-                var releaseSourceUrl = upstream?.CloneUrl ?? request.RemoteUrl;
-                if (resolvedUpstream != null && selectedRelease == null)
-                {
-                    MarkNoCurrentRelease(state);
-                }
-                else
-                {
-                    await CaptureLatestReleaseAsync(
-                        request,
-                        state,
-                        archiveStorageRoot,
-                        archivePath,
-                        releaseSourceUrl,
-                        progress,
-                        ct,
-                        releaseOverride: selectedRelease,
-                        allowCachedCapture: allowCachedCapture).ConfigureAwait(false);
-                }
-
-                if (state.ReleaseStatus == ArchiveReleaseStatus.Incomplete)
-                {
-                    var releaseError = string.IsNullOrWhiteSpace(state.LastReleaseError)
-                        ? "Current release capture did not complete."
-                        : state.LastReleaseError;
-                    state.LastError = releaseError;
-                    _stateStore.Save(state);
-                    return new ArchiveSyncResult(
-                        request.ProjectId,
-                        ArchiveSyncStatus.Failed,
-                        releaseError,
-                        state.LastSyncedCommitSha);
-                }
-
-                _stateStore.Save(state);
-                var message = state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease
-                    ? "Archive source synced; no current release is published."
-                    : "Archive source and current release archived at " + archivePath;
-                if (!string.IsNullOrWhiteSpace(sourceSelectionNote))
-                {
-                    message += " " + sourceSelectionNote;
-                    AppLogger.Info("Archive", request.ProjectId + ": " + sourceSelectionNote);
-                }
-                return new ArchiveSyncResult(
-                    request.ProjectId, ArchiveSyncStatus.Succeeded, message, state.LastSyncedCommitSha);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
+                return await CompleteSyncAsync(
+                    request, state, archiveStorageRoot, archivePath, source, progress, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (
                 ex is IOException ||
@@ -466,6 +299,128 @@ namespace ControlTower.Infrastructure.Archive
                 _stateStore.Save(state);
                 AppLogger.Error("Archive", "Archive sync failed for " + request.ProjectId + ": " + ex.Message, ex);
                 return new ArchiveSyncResult(request.ProjectId, ArchiveSyncStatus.Failed, ex.Message, state.LastSyncedCommitSha);
+            }
+        }
+
+        private async Task<ArchiveSyncResult> CompleteSyncAsync(
+            ArchiveSyncRequest request, ArchiveRepoState state, string archiveStorageRoot, string archivePath,
+            ArchiveSource source, IProgress<string>? progress, CancellationToken ct)
+        {
+            var commitSha = await ResolveHeadShaAsync(archivePath, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            var selectedUpstreamFullName = source.Upstream?.FullName ?? string.Empty;
+            var allowCachedCapture = string.Equals(
+                state.UpstreamFullName ?? string.Empty,
+                selectedUpstreamFullName,
+                StringComparison.OrdinalIgnoreCase);
+            state.ArchivePath = archivePath;
+            state.UpstreamStatus = ArchiveUpstreamStatus.Reachable;
+            state.LastSyncedUtc = DateTime.UtcNow;
+            state.LastSyncedCommitSha = commitSha ?? state.LastSyncedCommitSha;
+            state.LastError = string.Empty;
+            state.UpstreamFullName = selectedUpstreamFullName;
+            state.SourceSelectionNote = source.Note;
+
+            // Capture from the selected tracking source, reusing release
+            // metadata and confirmed absence from source selection.
+            var releaseSourceUrl = source.Upstream?.CloneUrl ?? request.RemoteUrl;
+            if (source.ReleaseChecked && source.Release == null)
+            {
+                MarkNoCurrentRelease(state);
+            }
+            else
+            {
+                await CaptureLatestReleaseAsync(
+                    request,
+                    state,
+                    archiveStorageRoot,
+                    archivePath,
+                    releaseSourceUrl,
+                    progress,
+                    ct,
+                    releaseOverride: source.Release,
+                    allowCachedCapture: allowCachedCapture).ConfigureAwait(false);
+            }
+
+            if (state.ReleaseStatus == ArchiveReleaseStatus.Incomplete)
+            {
+                var releaseError = string.IsNullOrWhiteSpace(state.LastReleaseError)
+                    ? "Current release capture did not complete."
+                    : state.LastReleaseError;
+                state.LastError = releaseError;
+                _stateStore.Save(state);
+                return new ArchiveSyncResult(
+                    request.ProjectId,
+                    ArchiveSyncStatus.Failed,
+                    releaseError,
+                    state.LastSyncedCommitSha);
+            }
+
+            _stateStore.Save(state);
+            var message = state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease
+                ? "Archive source synced; no current release is published."
+                : "Archive source and current release archived at " + archivePath;
+            if (!string.IsNullOrWhiteSpace(source.Note))
+            {
+                message += " " + source.Note;
+                AppLogger.Info("Archive", request.ProjectId + ": " + source.Note);
+            }
+            return new ArchiveSyncResult(
+                request.ProjectId, ArchiveSyncStatus.Succeeded, message, state.LastSyncedCommitSha);
+        }
+
+        private async Task<string?> ClaimArchiveAsync(
+            ArchiveSyncRequest request, string root, string path, bool isNewClone, CancellationToken ct)
+        {
+            if (!TryRevalidateArchiveDestination(request, root, request.ProjectId, path, out var error))
+                return error;
+
+            if (!isNewClone)
+            {
+                var originError = await ValidateArchiveOriginAsync(path, request.RemoteUrl, ct).ConfigureAwait(false);
+                if (originError != null) return originError;
+            }
+
+            if (!TryWriteOwnerMarker(path, request.ProjectId, GetRemoteIdentity(request.RemoteUrl), out var markerError))
+                return markerError;
+
+            return TryRevalidateArchiveDestination(request, root, request.ProjectId, path, out error) ? null : error;
+        }
+
+        private sealed record ArchiveSource(
+            ArchiveUpstreamRepo? Upstream, ArchiveReleaseInfo? Release, bool ReleaseChecked, string Note = "")
+        {
+            public static ArchiveSource ForkFallback { get; } = new(null, null, true,
+                "Original upstream is unavailable; using the reachable configured fork source instead.");
+        }
+
+        private async Task<ArchiveSource> SelectSourceAsync(
+            ArchiveSyncRequest request, string root, IProgress<string>? progress, CancellationToken ct)
+        {
+            var upstream = await _releaseClient.ResolveUpstreamAsync(request.RemoteUrl, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (upstream == null) return new(null, null, ReleaseChecked: false);
+
+            progress?.Report("Checking fork release: " + request.ProjectId);
+            var forkRelease = await _releaseClient.GetLatestReleaseAsync(request.RemoteUrl, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (forkRelease != null)
+                return new(null, forkRelease, true, "Using the configured fork source and its own published release.");
+
+            // Only confirmed absence of the original allows fallback to the release-less fork.
+            try
+            {
+                var release = await _releaseClient.GetLatestReleaseAsync(upstream.CloneUrl, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var (reachable, unavailable, message) = await CheckRemoteAsync(upstream.CloneUrl, root, ct).ConfigureAwait(false);
+                if (reachable) return new(upstream, release, ReleaseChecked: true);
+                if (unavailable) return ArchiveSource.ForkFallback;
+                throw new HttpRequestException("Could not verify the original upstream: " + message);
+            }
+            catch (HttpRequestException ex) when (
+                ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.UnavailableForLegalReasons)
+            {
+                return ArchiveSource.ForkFallback;
             }
         }
 
