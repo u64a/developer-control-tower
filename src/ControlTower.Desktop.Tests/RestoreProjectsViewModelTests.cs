@@ -2,6 +2,7 @@ using System.IO;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
+using ControlTower.Core.Validation;
 using ControlTower.Desktop.ViewModels;
 using ControlTower.Infrastructure.Configuration;
 
@@ -10,6 +11,21 @@ namespace ControlTower.Desktop.Tests;
 public sealed class RestoreProjectsViewModelTests
 {
     private const string Origin = "https://example.invalid/org/project.git";
+
+    [Fact]
+    public Task Scan_AvoidsUpdatingOriginsWhenPortfolioHasLoadErrors() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var batch = new Batch(RestoreClassification.Missing) { Source = RestoreUrlSource.LastScan };
+            var vm = batch.Create();
+            batch.Index.Issues.Add(new ValidationIssue(IssueSeverity.Error, "portfolio/project/id-duplicate", "Duplicate"));
+            await vm.ScanAsync();
+            Assert.Single(vm.Rows);
+            Assert.Empty(batch.Index.Projects[0].RemoteUrl);
+            Assert.Equal(0, batch.Saves);
+            Assert.False(vm.PortfolioMutated);
+            Assert.Contains("Could not save", vm.StatusText);
+        });
 
     [Fact]
     public Task DismissedScan_IgnoresLateResultsEvenIfScannerReturnsNormally() =>

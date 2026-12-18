@@ -259,13 +259,7 @@ namespace ControlTower.Core.UseCases
 
                 // Saving rewrites the file from the in-memory model, so never
                 // save one that did not load cleanly.
-                if (portfolio.Issues != null)
-                {
-                    foreach (var issue in portfolio.Issues)
-                    {
-                        if (issue != null && issue.Severity == IssueSeverity.Error) return 0;
-                    }
-                }
+                if (portfolio.LoadError != null) return 0;
 
                 var updated = 0;
                 foreach (var projectRef in portfolio.Projects)

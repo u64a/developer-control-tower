@@ -5,6 +5,7 @@ using System.Linq;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
+using ControlTower.Infrastructure.Configuration;
 using ControlTower.Infrastructure.Yaml;
 
 namespace ControlTower.Tests;
@@ -87,6 +88,24 @@ public class RestoreInputBuilderTests : IDisposable
         Assert.Equal(RestoreUrlSource.LaunchLink, inputs["linked"].RemoteUrlSource);
         Assert.Equal(string.Empty, inputs["unknown"].RemoteUrl);
         Assert.Equal(RestoreUrlSource.None, inputs["unknown"].RemoteUrlSource);
+    }
+
+    [Fact]
+    public void Build_OnlyResolvesConfiguredLocalStoresAndPreservesFolderOverride()
+    {
+        var stores = new StoreProvider([
+            new RepoStore { Id = "local", Root = _repos },
+            new RepoStore { Id = "remote", Type = "ssh", Root = "/srv" }
+        ]);
+        foreach (var store in new[] { "local", "remote", "unknown" })
+            _portfolio.Projects.Add(new ProjectRef { Id = store + "-project", StoreId = store, Folder = "custom" });
+        var builder = new RestoreInputBuilder(new FakePortfolioProvider(_portfolio), new ProjectYamlProvider(_configRoot),
+            stores, new ProjectMetadataLocator(_configRoot), _snapshots);
+
+        var input = Assert.Single(builder.Build());
+        Assert.Equal("local-project", input.ProjectId);
+        Assert.Equal("custom", input.Slug);
+        Assert.Equal(Path.Combine(_repos, "custom"), input.ExpectedPath);
     }
 
     [Fact]

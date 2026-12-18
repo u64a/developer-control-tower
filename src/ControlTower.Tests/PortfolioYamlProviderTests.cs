@@ -8,6 +8,46 @@ namespace ControlTower.Tests;
 
 public class PortfolioYamlProviderTests
 {
+    [Fact]
+    public void SavePortfolio_PartialLoadCannotReplaceOriginalFile()
+    {
+        const string yaml = "schema_version: 1\nprojects:\n  - {id: first, path: one}\n  - {id: FIRST, path: two}\n";
+        var path = WriteTempFile(yaml);
+        try
+        {
+            var provider = new PortfolioYamlProvider(path);
+            var projected = provider.LoadPortfolio();
+            Assert.Single(projected.Projects);
+            Assert.Throws<InvalidOperationException>(() => provider.SavePortfolio(projected));
+            Assert.Equal(yaml, File.ReadAllText(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void SavePortfolio_UsesOwnStagingFileAndPreservesExistingSibling()
+    {
+        var path = WriteTempFile("schema_version: 1\nprojects: []\n");
+        try
+        {
+            File.WriteAllText(path + ".tmp", "unrelated");
+            var provider = new PortfolioYamlProvider(path);
+            var portfolio = provider.LoadPortfolio();
+            portfolio.Projects.Add(new ProjectRef { Id = "new", StoreId = "local", Folder = "custom" });
+            provider.SavePortfolio(portfolio);
+            Assert.Equal("unrelated", File.ReadAllText(path + ".tmp"));
+            Assert.Equal("custom", Assert.Single(provider.LoadPortfolio().Projects).Folder);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
+        }
+    }
+
     private string WriteTempFile(string content)
     {
         var path = Path.Combine(Path.GetTempPath(), "ct-test-" + Guid.NewGuid().ToString("N") + ".yml");

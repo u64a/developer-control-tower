@@ -9,8 +9,8 @@ namespace ControlTower.Core.Contracts
         PortfolioIndex LoadPortfolio();
 
         /// <summary>
-        /// Persists the portfolio index back to disk. Writes are atomic
-        /// (temp file + copy). Comments and unknown fields in the existing
+        /// Persists a cleanly loaded portfolio using same-directory replacement.
+        /// Comments and unknown fields in the existing
         /// portfolio file are NOT preserved — the writer rewrites from the
         /// in-memory model.
         /// </summary>

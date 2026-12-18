@@ -425,7 +425,7 @@ namespace ControlTower.Desktop.ViewModels
             try
             {
                 var current = _portfolioProvider.LoadPortfolio();
-                if (current?.Projects == null) return null;
+                if (current?.Projects == null || current.LoadError != null) return null;
                 int updated = 0;
                 foreach (var p in current.Projects)
                 {

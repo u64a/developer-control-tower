@@ -140,24 +140,7 @@ namespace ControlTower.Infrastructure.Yaml
                 }
             }
 
-            WriteAtomic(_profilesPath, builder.ToString());
-        }
-
-        private static void WriteAtomic(string destinationPath, string content)
-        {
-            var tempPath = destinationPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                File.WriteAllText(tempPath, content, new UTF8Encoding(false));
-                File.Move(tempPath, destinationPath, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-            }
+            AtomicYamlFile.Write(_profilesPath, temp => File.WriteAllText(temp, builder.ToString(), new UTF8Encoding(false)));
         }
     }
 }
