@@ -506,25 +506,16 @@ namespace ControlTower.Desktop
             if (result == true && dialog.Created)
             {
                 var activeProfile = _session.ProfileState.ActiveProfile;
-                bool membershipSaved;
-                try
-                {
-                    membershipSaved = _session.ProfileManager.AppendProjectToActive(
-                        activeProfile,
-                        dialog.CreationRequest.ProjectId);
-                }
-                catch (Exception ex)
+                var membership = _session.ProfileManager.IncludeRegisteredProject(
+                    activeProfile, dialog.CreationRequest.ProjectId);
+                if (membership.MembershipError != null)
                 {
                     var fallbackError = string.Empty;
-                    try
-                    {
-                        _session.ProfileManager.SelectSyntheticFallback();
-                    }
-                    catch (Exception fallbackException)
+                    if (membership.FallbackError != null)
                     {
                         fallbackError = Environment.NewLine + Environment.NewLine +
                             "The machine-local fallback selection could not be saved: " +
-                            fallbackException.Message;
+                            membership.FallbackError;
                     }
 
                     var showingAllProjects = false;
@@ -548,7 +539,7 @@ namespace ControlTower.Desktop
                             ? "The current session has switched to All projects so the new project remains visible."
                             : "The fallback reload also failed; the project remains in the canonical portfolio and is available in Manage profiles.") +
                         Environment.NewLine + Environment.NewLine +
-                        ex.Message +
+                        membership.MembershipError +
                         fallbackError,
                         "Project Added - Profile Update Failed",
                         MessageBoxButton.OK,
@@ -558,7 +549,7 @@ namespace ControlTower.Desktop
 
                 try
                 {
-                    if (membershipSaved)
+                    if (membership.Changed)
                     {
                         await RebuildSessionAsync();
                     }

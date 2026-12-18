@@ -31,7 +31,33 @@ namespace ControlTower.Core.Models
         RemoteState RemoteState,
         DuplicateKind DuplicateKind,
         string DuplicateOfProjectId,
-        string Detail);
+        string Detail)
+    {
+        public bool CanRegister => DuplicateKind == DuplicateKind.None &&
+            RemoteState != RemoteState.OriginHasCredentials && Kind != RepoKind.Other;
+
+        public ProjectRegistrationRequest CreateRegistrationRequest()
+        {
+            if (!CanRegister) throw new InvalidOperationException("This scan result cannot be registered.");
+
+            var request = new ProjectRegistrationRequest
+            {
+                ProjectId = SuggestedSlug,
+                DisplayName = FolderName,
+                LocalPath = FolderPath,
+                RemoteUrl = DisplayOriginUrl
+            };
+            if (string.IsNullOrEmpty(DisplayOriginUrl)) return request;
+
+            var host = (DedupeIdentity ?? string.Empty).Split('/', 2)[0];
+            if (host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+                request.GitHubUrl = DisplayOriginUrl;
+            else if (host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase) ||
+                     host.EndsWith(".visualstudio.com", StringComparison.OrdinalIgnoreCase))
+                request.AdoUrl = DisplayOriginUrl;
+            return request;
+        }
+    }
 
     public sealed record ScanIssue(
         string RootPath,
