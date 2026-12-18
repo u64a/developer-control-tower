@@ -219,7 +219,8 @@ namespace ControlTower.Desktop
 
         private async void UpdateNowClick(object sender, RoutedEventArgs e)
         {
-            if (_result.Status != UpdateStatus.UpdateAvailable || BeforeLaunch?.Invoke() == false)
+            if (_result.Status != UpdateStatus.UpdateAvailable || !UpdateButton.IsEnabled ||
+                _cts.IsCancellationRequested || BeforeLaunch?.Invoke() == false)
             {
                 return;
             }
@@ -229,11 +230,12 @@ namespace ControlTower.Desktop
                 ? "Preparing download..."
                 : "Preparing update...";
 
+            var acceptingProgress = true;
             try
             {
                 var progress = new Progress<int>(value =>
                 {
-                    if (_result.Provider == UpdateProviderKind.PackagedRelease)
+                    if (acceptingProgress && !_cts.IsCancellationRequested && _result.Provider == UpdateProviderKind.PackagedRelease)
                     {
                         StatusText.Text = $"Downloading update... {value}%";
                     }
@@ -241,6 +243,7 @@ namespace ControlTower.Desktop
                 var launchResult = await _updateService
                     .LaunchUpdateAsync(_result, _cts.Token, progress)
                     .ConfigureAwait(true);
+                if (_cts.IsCancellationRequested) return;
                 if (launchResult.Spawned)
                 {
                     Confirmed = true;
@@ -261,12 +264,14 @@ namespace ControlTower.Desktop
             }
             catch (Exception ex)
             {
+                if (_cts.IsCancellationRequested) return;
                 AppLogger.Error("Update", "LaunchUpdate threw: " + ex.Message, ex);
                 StatusText.Text = "Could not start the updater: " + ex.Message;
             }
             finally
             {
-                if (!Confirmed)
+                acceptingProgress = false;
+                if (!Confirmed && !_cts.IsCancellationRequested)
                 {
                     UpdateButton.IsEnabled = _result.Status == UpdateStatus.UpdateAvailable;
                 }

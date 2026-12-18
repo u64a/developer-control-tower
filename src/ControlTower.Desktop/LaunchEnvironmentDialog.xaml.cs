@@ -72,48 +72,50 @@ namespace ControlTower.Desktop
 
         private void OkClick(object sender, RoutedEventArgs e)
         {
-            var name = (NameTextBox.Text ?? string.Empty).Trim();
-            var command = (CommandTextBox.Text ?? string.Empty).Trim();
-            var arguments = (ArgumentsTextBox.Text ?? string.Empty).Trim();
-            var remoteCommand = IsEditor ? string.Empty : (RemoteCommandTextBox.Text ?? string.Empty).Trim();
+            Result = BuildValidatedEntry();
+            if (Result != null)
+            {
+                DialogResult = true;
+            }
+        }
 
-            if (name.Length == 0 || !LaunchEnvironmentRules.IsSingleLine(name))
+        internal LaunchEnvironmentOverride BuildValidatedEntry()
+        {
+            // Preserve fields set by hand (such as the icon) without mutating the original.
+            var draft = _existing?.Clone() ?? new LaunchEnvironmentOverride();
+            draft.Name = NameTextBox.Text.Trim();
+            draft.Type = IsEditor ? "editor" : "terminal";
+            draft.Command = CommandTextBox.Text.Trim();
+            draft.Args = ArgumentsTextBox.Text.Trim();
+            var remote = RemoteCommandTextBox.Text.Trim();
+            draft.RemoteCommand = IsEditor || remote.Length == 0 ? null : remote;
+            draft.CopilotCompatible = !IsEditor && CopilotCompatibleCheckBox.IsChecked == true ? "true" : null;
+
+            if (draft.Name.Length == 0 || !LaunchEnvironmentRules.IsSingleLine(draft.Name))
             {
                 ShowError("Enter a name for this launch environment.", NameTextBox);
-                return;
+                return null;
             }
 
-            if (!LaunchEnvironmentRules.IsValidCommand(command))
+            if (!LaunchEnvironmentRules.IsValidCommand(draft.Command))
             {
                 ShowError("Enter the command to run. It cannot contain double quotes; put options in Arguments.", CommandTextBox);
-                return;
+                return null;
             }
 
-            if (!LaunchEnvironmentRules.IsSingleLine(arguments))
+            if (!LaunchEnvironmentRules.IsSingleLine(draft.Args))
             {
                 ShowError("Arguments must be a single line.", ArgumentsTextBox);
-                return;
+                return null;
             }
 
-            if (!LaunchEnvironmentRules.IsSingleLine(remoteCommand))
+            if (!LaunchEnvironmentRules.IsSingleLine(draft.RemoteCommand))
             {
                 ShowError("Remote command must be a single line.", RemoteCommandTextBox);
-                return;
+                return null;
             }
 
-            // Start from the stored entry so values this dialog does not show
-            // (an icon set by hand in settings.yml) survive an edit.
-            var result = _existing == null ? new LaunchEnvironmentOverride() : _existing.Clone();
-            result.Name = name;
-            result.Type = IsEditor ? "editor" : "terminal";
-            result.Command = command;
-            result.Args = arguments;
-            result.RemoteCommand = remoteCommand.Length == 0 ? null : remoteCommand;
-            result.CopilotCompatible = !IsEditor && CopilotCompatibleCheckBox.IsChecked == true ? "true" : null;
-
-            Result = result;
-            DialogResult = true;
-            Close();
+            return draft;
         }
 
         private void ShowError(string message, Control focus)
