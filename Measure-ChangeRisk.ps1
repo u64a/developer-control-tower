@@ -112,7 +112,7 @@ try {
     }
     $summary | Format-Table -AutoSize | Out-Host
     $all = $summary[-1]
-    if ($Check -and ($all.CRAP30 -gt 154 -or $all.CRAP100 -gt 40 -or $all.CC30 -gt 6)) {
+    if ($Check -and ($all.CRAP30 -gt 132 -or $all.CRAP100 -gt 27 -or $all.CC30 -gt 5)) {
         throw 'Change-risk budget exceeded. Review the highest scores in scores.csv.'
     }
 }
