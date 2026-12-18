@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using ControlTower.Core.Composition;
 using ControlTower.Core.Models;
 using ControlTower.Infrastructure.Configuration;
@@ -17,6 +18,77 @@ public sealed class VsCodeMaintenanceTests : IDisposable
     public void Dispose()
     {
         try { Directory.Delete(_root, true); } catch { }
+    }
+
+    [Theory]
+    [InlineData("code")]
+    [InlineData("code.cmd")]
+    [InlineData("Code.exe")]
+    public void CommandResolution_RequiresAnExistingOfficialLauncher(string name)
+    {
+        var install = Path.Combine(_root, "Microsoft VS Code");
+        var bin = Directory.CreateDirectory(Path.Combine(install, "bin")).FullName;
+        var exe = Path.Combine(install, "Code.exe");
+        var folder = name == "Code.exe" ? install : bin;
+        var launcher = Path.Combine(folder, name);
+        var other = Path.Combine(_root, name);
+        File.WriteAllText(other, "");
+        var path = string.Join(Path.PathSeparator, "relative", _root, folder);
+
+        Assert.Null(VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand(name, exe, path));
+        File.WriteAllText(launcher, "");
+        Assert.Equal(launcher, VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand(name, exe, path));
+        Assert.Equal(launcher, VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand($"\"{launcher}\"", exe, ""));
+        Assert.Null(VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand(other, exe, path));
+        Assert.Null(VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand(name, exe, _root));
+        Assert.Null(VsCodePreLaunchMaintenance.ResolveOfficialCodeCommand(launcher + " --option", exe, path));
+    }
+
+    [Theory]
+    [InlineData("x64", HttpStatusCode.OK, "https", "signature")]
+    [InlineData("arm64", HttpStatusCode.OK, "https", "signature")]
+    [InlineData("x64", HttpStatusCode.OK, "http", "unavailable")]
+    [InlineData("x64", HttpStatusCode.ServiceUnavailable, "https", "unavailable")]
+    public void Staging_RejectsUnsignedOrUnavailableDownloadsAndCleansOnlyItsOwnFile(string architecture,
+        HttpStatusCode status, string scheme, string reason)
+    {
+        var existing = Path.Combine(_root, "VSCodeUserSetup.exe");
+        File.WriteAllText(existing, "previous");
+        using var client = new HttpClient(new InstallerResponse(status, scheme, architecture));
+        var maintenance = new VsCodePreLaunchMaintenance(_ => throw new Xunit.Sdk.XunitException("Unexpected process"));
+
+        var result = maintenance.StageAndInstall(client, _root, architecture, Path.Combine(_root, "Code.exe"), "1.95.0");
+
+        Assert.True(result.CanLaunch);
+        Assert.Contains(reason, result.Message);
+        Assert.Equal(existing, Assert.Single(Directory.GetFiles(_root)));
+        Assert.Equal("previous", File.ReadAllText(existing));
+    }
+
+    private sealed class InstallerResponse(HttpStatusCode status, string scheme, string architecture) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Assert.Equal($"https://update.code.visualstudio.com/latest/win32-{architecture}-user/stable",
+                request.RequestUri!.AbsoluteUri);
+            request.RequestUri = new Uri($"{scheme}://download.invalid/installer");
+            return Task.FromResult(new HttpResponseMessage(status)
+            {
+                RequestMessage = request, Content = new StringContent("fixture")
+            });
+        }
+    }
+
+    [Theory]
+    [InlineData("1.95.0", "1.96.0+build", "1.96.0", true)]
+    [InlineData("1.95.0", "1.96.0", "1.95.0", false)]
+    [InlineData("1.95.0", "1.96.0", "1.97.0", false)]
+    [InlineData("1.95.0", "1.94.0", "1.94.0", false)]
+    [InlineData("1.95.0", "unknown", "unknown", false)]
+    public void UpdateConfirmation_RequiresTheExpectedNewerVersion(string original, string candidate,
+        string actual, bool expected)
+    {
+        Assert.Equal(expected, VsCodePreLaunchMaintenance.IsExpectedUpdate(original, candidate, actual));
     }
 
     [Theory]

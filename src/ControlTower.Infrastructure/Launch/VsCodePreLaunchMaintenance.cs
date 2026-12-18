@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
@@ -40,6 +39,7 @@ namespace ControlTower.Infrastructure.Launch
         private const string StableInstallerEndpointPrefix = "https://update.code.visualstudio.com/latest/win32-";
         private const string UserStableProductId = "{771FD6B0-FA20-440A-A002-3B3BAC16DC50}_is1";
         private const string MicrosoftPublisher = "Microsoft Corporation";
+        private const string UnsupportedCommand = "the configured VS Code command does not resolve to the official per-user stable installation.";
         private static readonly object ActiveMaintenanceLock = new object();
         private static Process _activeMaintenanceProcess;
         private readonly Func<ProcessStartInfo, Process> _startProcess;
@@ -195,9 +195,10 @@ namespace ControlTower.Infrastructure.Launch
                 return new VsCodeMaintenanceResult(true, "VS Code extensions skipped: " + installReason);
             }
 
-            if (!TryResolveOfficialCodeCommand(codeCommand, codeExe, out var resolvedCommand, out var commandReason))
+            var resolvedCommand = ResolveOfficialCodeCommand(codeCommand, codeExe, Environment.GetEnvironmentVariable("PATH"));
+            if (resolvedCommand == null)
             {
-                return new VsCodeMaintenanceResult(true, "VS Code extensions skipped: " + commandReason);
+                return new VsCodeMaintenanceResult(true, "VS Code extensions skipped: " + UnsupportedCommand);
             }
 
             try
@@ -258,34 +259,31 @@ namespace ControlTower.Infrastructure.Launch
                 return new VsCodeMaintenanceResult(true, "VS Code update skipped: " + unsupportedReason);
             }
 
-            if (!TryResolveOfficialCodeCommand(codeCommand, codeExe, out _, out var commandReason))
+            if (ResolveOfficialCodeCommand(codeCommand, codeExe, Environment.GetEnvironmentVariable("PATH")) == null)
             {
-                return new VsCodeMaintenanceResult(true, "VS Code update skipped: " + commandReason);
+                return new VsCodeMaintenanceResult(true, "VS Code update skipped: " + UnsupportedCommand);
             }
 
             var maintenanceDirectory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "DeveloperControlTower",
                 "maintenance");
-            var installerPath = Path.Combine(maintenanceDirectory, "VSCodeUserSetup.exe");
+            using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            return StageAndInstall(client, maintenanceDirectory, architecture, codeExe, installedVersion);
+        }
 
+        internal VsCodeMaintenanceResult StageAndInstall(HttpClient client, string maintenanceDirectory,
+            string architecture, string codeExe, string installedVersion)
+        {
+            var installerPath = Path.Combine(maintenanceDirectory, $"VSCodeUserSetup-{Guid.NewGuid():N}.exe");
             try
             {
                 Directory.CreateDirectory(maintenanceDirectory);
-                var endpoint = StableInstallerEndpointPrefix + architecture + "-user/stable";
                 using (var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5)))
-                using (var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan })
-                using (var response = client.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead, cancellation.Token).GetAwaiter().GetResult())
                 {
-                    if (!response.IsSuccessStatusCode || response.RequestMessage?.RequestUri?.Scheme != Uri.UriSchemeHttps)
+                    if (!DownloadInstaller(client, architecture, installerPath, cancellation.Token))
                     {
                         return new VsCodeMaintenanceResult(true, "VS Code update skipped: official update service was unavailable.");
-                    }
-
-                    using (var source = response.Content.ReadAsStream(cancellation.Token))
-                    using (var target = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    {
-                        source.CopyToAsync(target, 81920, cancellation.Token).GetAwaiter().GetResult();
                     }
                 }
 
@@ -294,58 +292,16 @@ namespace ControlTower.Infrastructure.Launch
                     return new VsCodeMaintenanceResult(true, "VS Code update skipped: downloaded installer did not have a valid Microsoft Authenticode signature.");
                 }
 
-                if (!TryGetVsCodeVersion(installerPath, out var candidateVersion) ||
-                    !IsNewerVersion(candidateVersion, installedVersion))
+                if (!TryGetVsCodeVersion(installerPath, out var candidateVersion))
+                {
+                    return new VsCodeMaintenanceResult(true, "VS Code update skipped: the installer version could not be verified.");
+                }
+                if (!IsNewerVersion(candidateVersion, installedVersion))
                 {
                     return new VsCodeMaintenanceResult(true, "VS Code is already up to date.");
                 }
 
-                if (!TryGetProcessBlockReason(out var runningMessage))
-                {
-                    return new VsCodeMaintenanceResult(true, "VS Code update skipped: " + runningMessage);
-                }
-
-                var installer = _startProcess(new ProcessStartInfo
-                {
-                    FileName = installerPath,
-                    Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NOCLOSEAPPLICATIONS /NOFORCECLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /NORESTART /MERGETASKS=\"!runcode\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                if (installer == null)
-                {
-                    return new VsCodeMaintenanceResult(true, "VS Code update did not start; opening editor.");
-                }
-
-                var retained = false;
-                try
-                {
-                    if (!installer.WaitForExit((int)TimeSpan.FromMinutes(10).TotalMilliseconds))
-                    {
-                        RetainActiveMaintenanceProcess(installer);
-                        retained = true;
-                        return new VsCodeMaintenanceResult(false, "VS Code updater is still running; editor launch was not started.");
-                    }
-
-                    if (installer.ExitCode != 0)
-                    {
-                        return new VsCodeMaintenanceResult(true, "VS Code update returned exit code " + installer.ExitCode + "; opening editor.");
-                    }
-                }
-                finally
-                {
-                    if (!retained)
-                    {
-                        installer.Dispose();
-                    }
-                }
-
-                return TryGetOfficialUserInstall(out var updatedCodeExe, out var updatedVersion, out _, out _) &&
-                       string.Equals(updatedCodeExe, codeExe, StringComparison.OrdinalIgnoreCase) &&
-                       IsNewerVersion(updatedVersion, installedVersion) &&
-                       VersionsEqual(updatedVersion, candidateVersion)
-                    ? new VsCodeMaintenanceResult(true, "VS Code updated.")
-                    : new VsCodeMaintenanceResult(true, "VS Code update completed but the expected version could not be verified; opening editor.");
+                return InstallAndVerify(installerPath, codeExe, installedVersion, candidateVersion);
             }
             catch (Exception ex) when (ex is HttpRequestException || ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OperationCanceledException)
             {
@@ -355,6 +311,58 @@ namespace ControlTower.Infrastructure.Launch
             {
                 try { if (File.Exists(installerPath)) File.Delete(installerPath); } catch { }
             }
+        }
+
+        private static bool DownloadInstaller(HttpClient client, string architecture, string installerPath, CancellationToken token)
+        {
+            var endpoint = StableInstallerEndpointPrefix + architecture + "-user/stable";
+            using var response = client.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult();
+            if (!response.IsSuccessStatusCode || response.RequestMessage?.RequestUri?.Scheme != Uri.UriSchemeHttps)
+                return false;
+
+            using var source = response.Content.ReadAsStream(token);
+            using var target = new FileStream(installerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            source.CopyToAsync(target, 81920, token).GetAwaiter().GetResult();
+            return true;
+        }
+
+        private VsCodeMaintenanceResult InstallAndVerify(string installerPath, string codeExe, string installedVersion, string candidateVersion)
+        {
+            if (!TryGetProcessBlockReason(out var runningMessage))
+                return new VsCodeMaintenanceResult(true, "VS Code update skipped: " + runningMessage);
+
+            var installer = _startProcess(new ProcessStartInfo
+            {
+                FileName = installerPath,
+                Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NOCLOSEAPPLICATIONS /NOFORCECLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /NORESTART /MERGETASKS=\"!runcode\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            if (installer == null)
+                return new VsCodeMaintenanceResult(true, "VS Code update did not start; opening editor.");
+
+            var retained = false;
+            try
+            {
+                if (!installer.WaitForExit((int)TimeSpan.FromMinutes(10).TotalMilliseconds))
+                {
+                    RetainActiveMaintenanceProcess(installer);
+                    retained = true;
+                    return new VsCodeMaintenanceResult(false, "VS Code updater is still running; editor launch was not started.");
+                }
+                if (installer.ExitCode != 0)
+                    return new VsCodeMaintenanceResult(true, "VS Code update returned exit code " + installer.ExitCode + "; opening editor.");
+            }
+            finally
+            {
+                if (!retained) installer.Dispose();
+            }
+
+            return TryGetOfficialUserInstall(out var updatedCodeExe, out var updatedVersion, out _, out _) &&
+                   string.Equals(updatedCodeExe, codeExe, StringComparison.OrdinalIgnoreCase) &&
+                   IsExpectedUpdate(installedVersion, candidateVersion, updatedVersion)
+                ? new VsCodeMaintenanceResult(true, "VS Code updated.")
+                : new VsCodeMaintenanceResult(true, "VS Code update completed but the expected version could not be verified; opening editor.");
         }
 
         private static bool TryGetOfficialUserInstall(out string codeExe, out string installedVersion, out string architecture, out string reason)
@@ -370,52 +378,31 @@ namespace ControlTower.Infrastructure.Launch
             }
             try
             {
-                using (var uninstall = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
+                using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + UserStableProductId);
+                if (!string.Equals(key?.GetValue("Publisher") as string, MicrosoftPublisher, StringComparison.Ordinal) ||
+                    string.IsNullOrWhiteSpace(key.GetValue("DisplayVersion") as string))
+                    return false;
+
+                var location = key.GetValue("InstallLocation") as string;
+                var expected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs", "Microsoft VS Code", "Code.exe");
+                if (string.IsNullOrWhiteSpace(location) || !PathsEqual(Path.Combine(location, "Code.exe"), expected) || !File.Exists(expected))
                 {
-                    if (uninstall == null) return false;
-                    foreach (var name in uninstall.GetSubKeyNames())
-                    {
-                        if (!string.Equals(name, UserStableProductId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        using (var key = uninstall.OpenSubKey(name))
-                        {
-                            if (!string.Equals(key?.GetValue("Publisher") as string, MicrosoftPublisher, StringComparison.Ordinal) ||
-                                string.IsNullOrWhiteSpace(key.GetValue("DisplayVersion") as string))
-                            {
-                                continue;
-                            }
-
-                            var location = key.GetValue("InstallLocation") as string;
-                            var candidate = string.IsNullOrWhiteSpace(location) ? string.Empty : Path.Combine(location, "Code.exe");
-                            var expected = Path.Combine(
-                                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                "Programs",
-                                "Microsoft VS Code",
-                                "Code.exe");
-                            if (!File.Exists(candidate) || !PathsEqual(candidate, expected))
-                            {
-                                reason = "the registered stable per-user VS Code executable was not found at its trusted install path.";
-                                return false;
-                            }
-
-                            codeExe = Path.GetFullPath(candidate);
-                            if (!TryGetVsCodeVersion(codeExe, out installedVersion))
-                            {
-                                reason = "the registered VS Code executable did not expose a valid VS Code version.";
-                                return false;
-                            }
-                            if (!TryGetArchitecture(candidate, out architecture))
-                            {
-                                reason = "the installed VS Code architecture is unsupported.";
-                                return false;
-                            }
-                            return true;
-                        }
-                    }
+                    reason = "the registered stable per-user VS Code executable was not found at its trusted install path.";
+                    return false;
                 }
+                if (!TryGetVsCodeVersion(expected, out installedVersion))
+                {
+                    reason = "the registered VS Code executable did not expose a valid VS Code version.";
+                    return false;
+                }
+                if (!TryGetArchitecture(expected, out architecture))
+                {
+                    reason = "the installed VS Code architecture is unsupported.";
+                    return false;
+                }
+                codeExe = expected;
+                return true;
             }
             catch (Exception)
             {
@@ -487,11 +474,12 @@ namespace ControlTower.Infrastructure.Launch
             return end >= 0 ? text.Substring(0, end) : text;
         }
 
-        private static bool VersionsEqual(string first, string second)
+        internal static bool IsExpectedUpdate(string original, string candidate, string actual)
         {
-            return Version.TryParse(NormalizeVersion(first), out var left) &&
-                   Version.TryParse(NormalizeVersion(second), out var right) &&
-                   left == right;
+            return Version.TryParse(NormalizeVersion(original), out var previous) &&
+                   Version.TryParse(NormalizeVersion(actual), out var installed) &&
+                   Version.TryParse(NormalizeVersion(candidate), out var expected) &&
+                   installed > previous && installed == expected;
         }
 
         private static bool TryGetVsCodeVersion(string path, out string version)
@@ -500,7 +488,7 @@ namespace ControlTower.Infrastructure.Launch
             try
             {
                 var info = FileVersionInfo.GetVersionInfo(path);
-                if (info.ProductName?.IndexOf("Visual Studio Code", StringComparison.OrdinalIgnoreCase) < 0 ||
+                if (info.ProductName?.Contains("Visual Studio Code", StringComparison.OrdinalIgnoreCase) != true ||
                     !Version.TryParse(NormalizeVersion(info.ProductVersion), out _))
                 {
                     return false;
@@ -588,70 +576,29 @@ namespace ControlTower.Infrastructure.Launch
             }
         }
 
-        private static bool TryResolveOfficialCodeCommand(string codeCommand, string officialCodeExe, out string resolvedCommand, out string reason)
+        internal static string ResolveOfficialCodeCommand(string codeCommand, string officialCodeExe, string searchPath)
         {
-            resolvedCommand = string.Empty;
-            reason = "the configured VS Code command does not resolve to the official per-user stable installation.";
             var command = (codeCommand ?? string.Empty).Trim().Trim('"');
-            if (string.IsNullOrWhiteSpace(command) || command.IndexOfAny(new[] { ' ', '\t', '\r', '\n', ';', '&', '|', '<', '>' }) >= 0)
+            var name = Path.GetFileName(command);
+            var expected = name.ToLowerInvariant() switch
             {
-                return false;
-            }
+                "code.exe" => officialCodeExe,
+                "code" or "code.cmd" => Path.Combine(Path.GetDirectoryName(officialCodeExe), "bin", name),
+                _ => null
+            };
+            if (expected == null || !File.Exists(expected)) return null;
 
-            var candidates = new List<string>();
             if (Path.IsPathFullyQualified(command))
-            {
-                candidates.Add(command);
-            }
-            else if (string.Equals(command, "code", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(command, "code.cmd", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(command, "Code.exe", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator))
-                {
-                    if (Path.IsPathFullyQualified(directory))
-                    {
-                        candidates.Add(Path.Combine(directory, command));
-                    }
-                }
-            }
-            else
-            {
-                return false;
-            }
+                return PathsEqual(command, expected) ? expected : null;
+            if (command != name) return null;
 
-            foreach (var candidate in candidates)
+            var expectedDirectory = Path.GetDirectoryName(expected);
+            foreach (var directory in (searchPath ?? string.Empty).Split(Path.PathSeparator))
             {
-                try
-                {
-                    if (!File.Exists(candidate))
-                    {
-                        continue;
-                    }
-
-                    var name = Path.GetFileName(candidate);
-                    if (string.Equals(name, "Code.exe", StringComparison.OrdinalIgnoreCase) && PathsEqual(candidate, officialCodeExe))
-                    {
-                        resolvedCommand = Path.GetFullPath(candidate);
-                        return true;
-                    }
-
-                    var expectedLauncher = Path.Combine(Path.GetDirectoryName(officialCodeExe), "bin", name);
-                    if ((string.Equals(name, "code", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(name, "code.cmd", StringComparison.OrdinalIgnoreCase)) &&
-                        PathsEqual(candidate, expectedLauncher))
-                    {
-                        resolvedCommand = Path.GetFullPath(candidate);
-                        return true;
-                    }
-                }
-                catch (Exception)
-                {
-                    // Invalid PATH entries are ignored; only an exact trusted match is eligible.
-                }
+                if (Path.IsPathFullyQualified(directory) && PathsEqual(directory, expectedDirectory))
+                    return expected;
             }
-
-            return false;
+            return null;
         }
 
         private static bool PathsEqual(string first, string second)
