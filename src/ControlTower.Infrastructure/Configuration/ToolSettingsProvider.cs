@@ -115,86 +115,8 @@ namespace ControlTower.Infrastructure.Configuration
                 var index = environments.FindIndex(e => e.Id == id);
                 var baseline = index >= 0 ? environments[index] : null;
 
-                var kind = baseline?.Kind ?? LaunchEnvironmentKind.Terminal;
-                if (!string.IsNullOrWhiteSpace(spec.Type))
-                {
-                    if (string.Equals(spec.Type.Trim(), "editor", StringComparison.OrdinalIgnoreCase))
-                    {
-                        kind = LaunchEnvironmentKind.Editor;
-                    }
-                    else if (string.Equals(spec.Type.Trim(), "terminal", StringComparison.OrdinalIgnoreCase))
-                    {
-                        kind = LaunchEnvironmentKind.Terminal;
-                    }
-                    else
-                    {
-                        issues.Add(new ValidationIssue(
-                            IssueSeverity.Warning,
-                            "settings/launch/invalid-type",
-                            $"Ignored launch environment '{id}' — type must be 'editor' or 'terminal'."));
-                        continue;
-                    }
-                }
-
-                var command = FirstNonEmpty(spec.Command, baseline?.Command);
-                if (!LaunchEnvironmentRules.IsValidCommand(command))
-                {
-                    issues.Add(new ValidationIssue(
-                        IssueSeverity.Warning,
-                        "settings/launch/invalid-command",
-                        $"Ignored launch environment '{id}' — command is missing or contains invalid characters."));
-                    continue;
-                }
-
-                var args = spec.Args ?? baseline?.Arguments ?? string.Empty;
-                var remoteCommand = spec.RemoteCommand ?? baseline?.RemoteCommand ?? string.Empty;
-                if (!LaunchEnvironmentRules.IsSingleLine(args) || !LaunchEnvironmentRules.IsSingleLine(remoteCommand))
-                {
-                    issues.Add(new ValidationIssue(
-                        IssueSeverity.Warning,
-                        "settings/launch/invalid-args",
-                        $"Ignored launch environment '{id}' — args/remote_command must be a single line."));
-                    continue;
-                }
-
-                var icon = baseline?.IconPath ?? string.Empty;
-                if (!string.IsNullOrWhiteSpace(spec.Icon))
-                {
-                    var candidate = Environment.ExpandEnvironmentVariables(spec.Icon.Trim().Trim('"'));
-                    if (IsValidIconPath(candidate))
-                    {
-                        icon = candidate;
-                    }
-                    else
-                    {
-                        issues.Add(new ValidationIssue(
-                            IssueSeverity.Warning,
-                            "settings/launch/invalid-icon",
-                            $"Ignored icon for launch environment '{id}' — must be an existing absolute .ico, .png, .exe or .dll file."));
-                    }
-                }
-
-                // Built-ins keep their own identity: only a custom terminal
-                // can be declared a Copilot CLI wrapper.
-                var copilotCompatible = false;
-                if (baseline == null && !LaunchEnvironmentRules.TryParseFlag(spec.CopilotCompatible, out copilotCompatible))
-                {
-                    issues.Add(new ValidationIssue(
-                        IssueSeverity.Warning,
-                        "settings/launch/invalid-copilot-compatible",
-                        $"Ignored copilot_compatible for launch environment '{id}' — it must be true or false."));
-                }
-
-                var merged = new LaunchEnvironment(
-                    id,
-                    FirstNonEmpty(spec.Name, baseline?.DisplayName, id),
-                    kind,
-                    Environment.ExpandEnvironmentVariables(command.Trim()),
-                    args.Trim(),
-                    remoteCommand.Trim(),
-                    icon,
-                    baseline?.IsBuiltIn ?? false,
-                    copilotCompatible);
+                var merged = MergeEnvironment(id, spec, baseline, issues);
+                if (merged == null) continue;
 
                 if (index >= 0)
                 {
@@ -219,12 +141,70 @@ namespace ControlTower.Infrastructure.Configuration
             return catalog;
         }
 
+        private static LaunchEnvironment MergeEnvironment(string id, LaunchEnvironmentOverride spec,
+            LaunchEnvironment baseline, IList<ValidationIssue> issues)
+        {
+            var kind = spec.Type?.Trim().ToLowerInvariant() switch
+            {
+                null or "" => baseline?.Kind ?? LaunchEnvironmentKind.Terminal,
+                "editor" => LaunchEnvironmentKind.Editor,
+                "terminal" => LaunchEnvironmentKind.Terminal,
+                _ => (LaunchEnvironmentKind?)null
+            };
+            if (kind == null)
+            {
+                issues.Add(new ValidationIssue(IssueSeverity.Warning, "settings/launch/invalid-type",
+                    $"Ignored launch environment '{id}' — type must be 'editor' or 'terminal'."));
+                return null;
+            }
+
+            var command = FirstNonEmpty(spec.Command, baseline?.Command);
+            if (!LaunchEnvironmentRules.IsValidCommand(command))
+            {
+                issues.Add(new ValidationIssue(IssueSeverity.Warning, "settings/launch/invalid-command",
+                    $"Ignored launch environment '{id}' — command is missing or contains invalid characters."));
+                return null;
+            }
+
+            var args = spec.Args ?? baseline?.Arguments ?? string.Empty;
+            var remoteCommand = spec.RemoteCommand ?? baseline?.RemoteCommand ?? string.Empty;
+            if (!LaunchEnvironmentRules.IsSingleLine(args) || !LaunchEnvironmentRules.IsSingleLine(remoteCommand))
+            {
+                issues.Add(new ValidationIssue(IssueSeverity.Warning, "settings/launch/invalid-args",
+                    $"Ignored launch environment '{id}' — args/remote_command must be a single line."));
+                return null;
+            }
+
+            var icon = ResolveIcon(id, spec.Icon, baseline?.IconPath, issues);
+            var copilotCompatible = false;
+            if (baseline == null && !LaunchEnvironmentRules.TryParseFlag(spec.CopilotCompatible, out copilotCompatible))
+            {
+                issues.Add(new ValidationIssue(IssueSeverity.Warning, "settings/launch/invalid-copilot-compatible",
+                    $"Ignored copilot_compatible for launch environment '{id}' — it must be true or false."));
+            }
+
+            return new LaunchEnvironment(id, FirstNonEmpty(spec.Name, baseline?.DisplayName, id),
+                kind.Value, Environment.ExpandEnvironmentVariables(command), args.Trim(), remoteCommand.Trim(),
+                icon, baseline?.IsBuiltIn ?? false, copilotCompatible);
+        }
+
+        private static string ResolveIcon(string id, string configured, string fallback, IList<ValidationIssue> issues)
+        {
+            if (string.IsNullOrWhiteSpace(configured)) return fallback;
+            var candidate = Environment.ExpandEnvironmentVariables(configured.Trim().Trim('"'));
+            if (IsValidIconPath(candidate)) return candidate;
+
+            issues.Add(new ValidationIssue(IssueSeverity.Warning, "settings/launch/invalid-icon",
+                $"Ignored icon for launch environment '{id}' — must be an existing absolute .ico, .png, .exe or .dll file."));
+            return fallback;
+        }
+
         private static bool IsValidIconPath(string path)
         {
             try
             {
                 return !string.IsNullOrWhiteSpace(path) &&
-                       !HasControlChars(path) &&
+                       LaunchEnvironmentRules.IsSingleLine(path) &&
                        Path.IsPathRooted(path) &&
                        AllowedIconExtensions.Contains(Path.GetExtension(path)) &&
                        File.Exists(path);
@@ -233,24 +213,6 @@ namespace ControlTower.Infrastructure.Configuration
             {
                 return false;
             }
-        }
-
-        private static bool HasControlChars(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-            {
-                return false;
-            }
-
-            foreach (var c in value)
-            {
-                if (char.IsControl(c))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private static string FirstNonEmpty(params string[] values)
@@ -266,7 +228,7 @@ namespace ControlTower.Infrastructure.Configuration
             return string.Empty;
         }
 
-        private static void ApplySettingsFile(ToolSettings settings, string filePath)
+        internal static void ApplySettingsFile(ToolSettings settings, string filePath)
         {
             if (!File.Exists(filePath))
             {

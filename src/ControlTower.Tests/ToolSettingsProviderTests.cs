@@ -8,6 +8,60 @@ namespace ControlTower.Tests;
 public class ToolSettingsProviderTests
 {
     [Fact]
+    public void Layers_ReplaceStoresByIdButMergeLaunchFieldsAndPreserveBuiltIns()
+    {
+        var temp = Directory.CreateTempSubdirectory("ct-layers-");
+        try
+        {
+            var global = Path.Combine(temp.FullName, "global.yml");
+            var local = Path.Combine(temp.FullName, "local.yml");
+            File.WriteAllText(global, """
+            stores:
+              work: {type: ssh, root: /projects, host: old.invalid, user: old, port: 2222}
+              tools: {root: tools}
+            launch:
+              default_environment: custom
+              environments:
+                custom: {name: Custom, command: tool, args: --global}
+                vscode: {args: --reuse-window}
+            """);
+            File.WriteAllText(local, """
+            stores:
+              WORK: {root: here}
+              tools: {type: unsupported}
+              ' ': {type: local}
+              remote: {type: SSH, host: new.invalid, port: 2200, root: /src}
+            launch:
+              environments:
+                CUSTOM: {args: --local}
+                vscode: {type: invalid}
+            """);
+
+            var settings = new ToolSettings();
+            ToolSettingsProvider.ApplySettingsFile(settings, global);
+            ToolSettingsProvider.ApplySettingsFile(settings, local);
+            var catalog = ToolSettingsProvider.BuildLaunchCatalog(settings);
+
+            Assert.Equal(new[] { "WORK", "tools", "remote" }, settings.Stores.Select(s => s.Id));
+            var replaced = settings.Stores[0];
+            Assert.Equal("local", replaced.Type);
+            Assert.Equal("here", replaced.Root);
+            Assert.Empty(replaced.Host);
+            Assert.Empty(replaced.User);
+            Assert.Equal("tools", settings.Stores[1].Root);
+            Assert.Equal("new.invalid", settings.Stores[2].Host);
+            Assert.Equal(2200, settings.Stores[2].Port);
+            Assert.Equal("custom", catalog.DefaultId);
+            Assert.Equal("tool", catalog.Resolve(null).Command);
+            Assert.Equal("--local", catalog.Resolve(null).Arguments);
+            Assert.True(catalog.Find("vscode")!.IsBuiltIn);
+            Assert.Empty(catalog.Find("vscode")!.Arguments);
+            Assert.Equal("settings/launch/invalid-type", Assert.Single(settings.Issues).Code);
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Load_LibraryPathOutsideAllowedRoots_RaisesIssueAndFallsBack()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "ct-settings-" + Guid.NewGuid().ToString("N"));
