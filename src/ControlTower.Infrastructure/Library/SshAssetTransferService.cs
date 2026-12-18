@@ -1,10 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Infrastructure.Diagnostics;
@@ -20,18 +17,14 @@ namespace ControlTower.Infrastructure.Library
     /// </summary>
     public sealed class SshAssetTransferService : IAssetTransferService
     {
-        private readonly IStoreProvider _storeProvider;
-        private readonly ICredentialStore _credentialStore;
-        private readonly SshNetClientFactory _sshClientFactory;
+        private readonly SshAssetConnection _connection;
 
         public SshAssetTransferService(
             IStoreProvider storeProvider,
             ICredentialStore credentialStore,
             SshNetClientFactory sshClientFactory)
         {
-            _storeProvider = storeProvider;
-            _credentialStore = credentialStore;
-            _sshClientFactory = sshClientFactory ?? throw new ArgumentNullException(nameof(sshClientFactory));
+            _connection = new SshAssetConnection(storeProvider, credentialStore, sshClientFactory);
         }
 
         public AssetPushPlan PreparePush(
@@ -46,56 +39,14 @@ namespace ControlTower.Infrastructure.Library
 
             var plan = new AssetPushPlan { Asset = asset, TargetRoot = targetProjectRoot };
 
-            if (!TryParseSshPath(targetProjectRoot, out var hostPart, out var remoteRoot))
+            if (!_connection.TryPrepare(targetProjectRoot, AssetTransferFiles.Target(asset, assetType),
+                    out var store, out var hostPart, out var resolvedTarget, out var remoteIsWindows, out var issue))
             {
-                plan.Warnings.Add("Target is not a recognised SSH path.");
-                return plan;
-            }
-
-            var (hostname, user) = SplitHost(hostPart);
-            var store = FindMatchingStore(hostname, user);
-            if (store == null)
-            {
-                plan.Warnings.Add($"No SSH store configured for host '{hostname}'.");
-                return plan;
-            }
-
-            var password = string.IsNullOrWhiteSpace(store.CredentialTarget)
-                ? string.Empty
-                : _credentialStore.GetPassword(store.CredentialTarget);
-            int port = store.Port > 0 ? store.Port : 22;
-            var sshUser = user ?? store.User;
-
-            // Detect remote OS once.
-            bool remoteIsWindows;
-            try
-            {
-                using var probe = OpenSsh(hostname, port, sshUser, password);
-                probe.Connect();
-                using var cmd = probe.RunCommand("echo %OS%");
-                remoteIsWindows = cmd.Result?.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0;
-                probe.Disconnect();
-            }
-            catch (Exception ex)
-            {
-                plan.Warnings.Add("Could not connect to SSH host: " + ex.Message);
+                plan.Warnings.Add(issue);
                 return plan;
             }
 
             plan.RemoteIsWindows = remoteIsWindows;
-            var targetRel = AssetTransferFiles.Target(asset, assetType);
-
-            if (!LibraryPathContainment.TryResolveRemoteTarget(
-                    remoteRoot,
-                    targetRel,
-                    remoteIsWindows,
-                    out var resolvedTarget,
-                    out var targetIssue))
-            {
-                plan.Warnings.Add("Remote target rejected: " + targetIssue);
-                return plan;
-            }
-
             plan.ResolvedTargetPath = $"{hostPart}:{resolvedTarget}";
 
             if (string.IsNullOrWhiteSpace(asset.AbsoluteRoot) || !Directory.Exists(asset.AbsoluteRoot))
@@ -108,7 +59,7 @@ namespace ControlTower.Infrastructure.Library
             // Open SFTP for diff + later apply.
             try
             {
-                using var sftp = OpenSftp(hostname, port, sshUser, password);
+                using var sftp = _connection.CreateSftp(store);
                 sftp.Connect();
 
                 foreach (var rel in sourceFiles)
@@ -128,17 +79,18 @@ namespace ControlTower.Infrastructure.Library
 
                     FileChangeKind kind;
                     long? targetSize = null;
-                    if (!sftp.Exists(NormaliseSftpPath(tgtRemote, remoteIsWindows)))
+                    var sftpPath = SshAssetConnection.SftpPath(tgtRemote, remoteIsWindows);
+                    if (!sftp.Exists(sftpPath))
                     {
                         kind = FileChangeKind.New;
                     }
                     else
                     {
-                        var attrs = sftp.GetAttributes(NormaliseSftpPath(tgtRemote, remoteIsWindows));
+                        var attrs = sftp.GetAttributes(sftpPath);
                         targetSize = attrs.Size;
 
                         // Hash both sides.
-                        if (HashEqualsRemote(sftp, srcAbs, NormaliseSftpPath(tgtRemote, remoteIsWindows)))
+                        if (HashEqualsRemote(sftp, srcAbs, sftpPath))
                         {
                             kind = FileChangeKind.Identical;
                         }
@@ -164,7 +116,7 @@ namespace ControlTower.Infrastructure.Library
             }
             catch (Exception ex)
             {
-                plan.Warnings.Add("SFTP preview failed: " + ex.Message);
+                plan.Warnings.Add(SshAssetConnection.Failure("SFTP preview failed", ex));
             }
 
             return plan;
@@ -198,26 +150,16 @@ namespace ControlTower.Infrastructure.Library
                 return result;
             }
 
-            var (hostname, user) = SplitHost(hostPart);
-            var store = FindMatchingStore(hostname, user);
-            if (store == null)
+            if (!_connection.TryResolve(hostPart, out var store, out var issue))
             {
-                result.Success = false;
-                result.Message = $"No SSH store configured for host '{hostname}'.";
+                result.Message = issue;
                 return result;
             }
 
-            var password = string.IsNullOrWhiteSpace(store.CredentialTarget)
-                ? string.Empty
-                : _credentialStore.GetPassword(store.CredentialTarget);
-            int port = store.Port > 0 ? store.Port : 22;
-            var sshUser = user ?? store.User;
-
             try
             {
-                using var sftp = OpenSftp(hostname, port, sshUser, password);
+                using var sftp = _connection.CreateSftp(store);
                 sftp.Connect();
-                AppLogger.Info("sftp.apply", $"Connected to {hostname}:{port} as {sshUser}; remote=Windows? {remoteIsWindows}");
                 var pathAccessor = new SshNetSftpPathAccessor(sftp);
 
                 foreach (var change in plan.Changes)
@@ -276,7 +218,7 @@ namespace ControlTower.Infrastructure.Library
 
                     if (!SftpUploadPathGuard.TryPrepareUpload(
                             pathAccessor,
-                            NormaliseSftpPath(normalizedProjectRoot, remoteIsWindows),
+                            SshAssetConnection.SftpPath(normalizedProjectRoot, remoteIsWindows),
                             descendantSegments,
                             caseInsensitiveNames: remoteIsWindows,
                             out var sftpPath,
@@ -288,7 +230,7 @@ namespace ControlTower.Infrastructure.Library
                         return result;
                     }
 
-                    var expectedSftpPath = NormaliseSftpPath(
+                    var expectedSftpPath = SshAssetConnection.SftpPath(
                         normalizedTarget,
                         remoteIsWindows);
                     if (!string.Equals(
@@ -304,7 +246,6 @@ namespace ControlTower.Infrastructure.Library
                         return result;
                     }
 
-                    AppLogger.Info("sftp.apply", $"Uploading {change.SourceAbsolutePath} -> {sftpPath}");
                     sftp.UploadFile(fs, sftpPath, canOverride: true);
                     result.FilesWritten++;
                 }
@@ -313,9 +254,9 @@ namespace ControlTower.Infrastructure.Library
             }
             catch (Exception ex)
             {
-                AppLogger.Error("sftp.apply", "SFTP upload failed", ex);
                 result.Success = false;
-                result.Message = "SFTP upload failed: " + ex.Message;
+                result.Message = SshAssetConnection.Failure("SFTP upload failed", ex);
+                AppLogger.Error("sftp.apply", result.Message);
                 return result;
             }
 
@@ -337,64 +278,22 @@ namespace ControlTower.Infrastructure.Library
 
             var plan = new AssetPushPlan { Asset = asset, TargetRoot = sourceProjectRoot };
 
-            if (!TryParseSshPath(sourceProjectRoot, out var hostPart, out var remoteRoot))
+            if (!_connection.TryPrepare(sourceProjectRoot, AssetTransferFiles.Target(asset, assetType),
+                    out var store, out _, out var remoteAssetFolder, out var remoteIsWindows, out var issue))
             {
-                plan.Warnings.Add("Source is not a recognised SSH path.");
-                return plan;
-            }
-
-            var (hostname, user) = SplitHost(hostPart);
-            var store = FindMatchingStore(hostname, user);
-            if (store == null)
-            {
-                plan.Warnings.Add($"No SSH store configured for host '{hostname}'.");
-                return plan;
-            }
-
-            var password = string.IsNullOrWhiteSpace(store.CredentialTarget)
-                ? string.Empty
-                : _credentialStore.GetPassword(store.CredentialTarget);
-            int port = store.Port > 0 ? store.Port : 22;
-            var sshUser = user ?? store.User;
-
-            bool remoteIsWindows;
-            try
-            {
-                using var probe = OpenSsh(hostname, port, sshUser, password);
-                probe.Connect();
-                using var cmd = probe.RunCommand("echo %OS%");
-                remoteIsWindows = cmd.Result?.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0;
-                probe.Disconnect();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Error("sftp.pull", "Probe failed", ex);
-                plan.Warnings.Add("Could not connect to SSH host: " + ex.Message);
+                plan.Warnings.Add(issue);
                 return plan;
             }
 
             plan.RemoteIsWindows = remoteIsWindows;
-            var targetRel = AssetTransferFiles.Target(asset, assetType);
-
-            if (!LibraryPathContainment.TryResolveRemoteTarget(
-                    remoteRoot,
-                    targetRel,
-                    remoteIsWindows,
-                    out var remoteAssetFolder,
-                    out var targetIssue))
-            {
-                plan.Warnings.Add("Remote source target rejected: " + targetIssue);
-                return plan;
-            }
-
             plan.ResolvedTargetPath = asset.AbsoluteRoot;
 
             try
             {
-                using var sftp = OpenSftp(hostname, port, sshUser, password);
+                using var sftp = _connection.CreateSftp(store);
                 sftp.Connect();
 
-                var remoteDirSftp = NormaliseSftpPath(remoteAssetFolder, remoteIsWindows);
+                var remoteDirSftp = SshAssetConnection.SftpPath(remoteAssetFolder, remoteIsWindows);
                 if (!sftp.Exists(remoteDirSftp))
                 {
                     plan.Warnings.Add($"No deployed copy of '{asset.Id}' found at {remoteDirSftp}.");
@@ -420,10 +319,10 @@ namespace ControlTower.Infrastructure.Library
                         continue;
                     }
 
-                    var tgtAbs = Path.GetFullPath(Path.Combine(asset.AbsoluteRoot, rel));
-                    if (!AssetTransferFiles.IsUnder(tgtAbs, asset.AbsoluteRoot))
+                    if (!LibraryPathContainment.TryResolveLocalDescendant(asset.AbsoluteRoot, rel,
+                            true, out var tgtAbs, out var targetIssue))
                     {
-                        plan.Warnings.Add($"Skipping '{rel}' (target escapes library asset root).");
+                        plan.Warnings.Add($"Skipping '{rel}': {targetIssue}");
                         continue;
                     }
 
@@ -441,7 +340,7 @@ namespace ControlTower.Infrastructure.Library
                     }
                     catch (Exception ex)
                     {
-                        AppLogger.Warn("sftp.pull", $"Failed to download '{remoteFile}': {ex.Message}");
+                        plan.Warnings.Add(SshAssetConnection.Failure($"Failed to download '{rel}'", ex));
                         try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
                         continue;
                     }
@@ -474,8 +373,7 @@ namespace ControlTower.Infrastructure.Library
             }
             catch (Exception ex)
             {
-                AppLogger.Error("sftp.pull", "Pull preview failed", ex);
-                plan.Warnings.Add("SFTP pull preview failed: " + ex.Message);
+                plan.Warnings.Add(SshAssetConnection.Failure("SFTP pull preview failed", ex));
             }
 
             return plan;
@@ -485,7 +383,7 @@ namespace ControlTower.Infrastructure.Library
         {
             foreach (var entry in sftp.ListDirectory(remoteDir))
             {
-                if (entry.Name == "." || entry.Name == "..") continue;
+                if (entry.Name == "." || entry.Name == ".." || entry.IsSymbolicLink) continue;
                 if (entry.IsDirectory)
                 {
                     foreach (var sub in EnumerateRemoteFiles(sftp, entry.FullName))
@@ -514,28 +412,6 @@ namespace ControlTower.Infrastructure.Library
             return true;
         }
 
-        private SshClient OpenSsh(string host, int port, string user, string password)
-        {
-            _sshClientFactory.EnsureHostKeyPolicyConfigured();
-            return _sshClientFactory.CreateSshClient(
-                host,
-                port,
-                user,
-                password,
-                TimeSpan.FromSeconds(10));
-        }
-
-        private SftpClient OpenSftp(string host, int port, string user, string password)
-        {
-            _sshClientFactory.EnsureHostKeyPolicyConfigured();
-            return _sshClientFactory.CreateSftpClient(
-                host,
-                port,
-                user,
-                password,
-                TimeSpan.FromSeconds(10));
-        }
-
         private static bool TryValidateApplyPlan(
             AssetPushPlan plan,
             out string hostPart,
@@ -557,7 +433,7 @@ namespace ControlTower.Infrastructure.Library
             }
 
             remoteIsWindows = plan.RemoteIsWindows.Value;
-            if (!TryParseSshPath(
+            if (!SshAssetConnection.TryParse(
                     plan.TargetRoot,
                     out var projectHostPart,
                     out var candidateProjectRoot))
@@ -566,7 +442,7 @@ namespace ControlTower.Infrastructure.Library
                 return false;
             }
 
-            if (!TryParseSshPath(
+            if (!SshAssetConnection.TryParse(
                     plan.ResolvedTargetPath,
                     out hostPart,
                     out var candidateTarget))
@@ -578,7 +454,7 @@ namespace ControlTower.Infrastructure.Library
             if (!string.Equals(
                     projectHostPart,
                     hostPart,
-                    StringComparison.OrdinalIgnoreCase))
+                    StringComparison.Ordinal))
             {
                 issue = "The resolved target host differs from the original project host.";
                 return false;
@@ -704,56 +580,6 @@ namespace ControlTower.Infrastructure.Library
             }
 
             return true;
-        }
-
-        private static bool TryParseSshPath(string sshPath, out string host, out string remotePath)
-        {
-            host = string.Empty;
-            remotePath = string.Empty;
-            if (string.IsNullOrWhiteSpace(sshPath)) return false;
-            var sep = sshPath.IndexOf(':');
-            if (sep <= 1 || sep >= sshPath.Length - 1) return false;
-            host = sshPath.Substring(0, sep).Trim();
-            remotePath = sshPath.Substring(sep + 1);
-            return Regex.IsMatch(host, @"^[A-Za-z0-9][A-Za-z0-9._@-]*$") &&
-                   !string.IsNullOrWhiteSpace(remotePath) &&
-                   remotePath.IndexOfAny(new[] { '\r', '\n', '"' }) < 0;
-        }
-
-        private static (string hostname, string user) SplitHost(string hostPart)
-        {
-            var at = hostPart.IndexOf('@');
-            if (at > 0)
-            {
-                return (hostPart.Substring(at + 1), hostPart.Substring(0, at));
-            }
-            return (hostPart, null);
-        }
-
-        private RepoStore FindMatchingStore(string hostname, string user)
-        {
-            var stores = _storeProvider?.GetStores();
-            if (stores == null || stores.Count == 0) return null;
-            var match = stores.FirstOrDefault(s =>
-                s.IsSsh &&
-                string.Equals(s.Host, hostname, StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(user) &&
-                string.Equals(s.User, user, StringComparison.OrdinalIgnoreCase));
-            return match ?? stores.FirstOrDefault(s =>
-                s.IsSsh && string.Equals(s.Host, hostname, StringComparison.OrdinalIgnoreCase));
-        }
-
-        // SFTP always uses forward slashes on the wire. Windows OpenSSH server
-        // expects drive-letter paths to be prefixed with '/' (e.g. /D:/repos/...).
-        // Linux/macOS use the usual /path layout.
-        private static string NormaliseSftpPath(string path, bool remoteIsWindows)
-        {
-            var p = (path ?? string.Empty).Replace('\\', '/');
-            if (remoteIsWindows && Regex.IsMatch(p, @"^[A-Za-z]:/"))
-            {
-                p = "/" + p;
-            }
-            return p;
         }
 
         private static bool HashEqualsRemote(SftpClient sftp, string localPath, string remoteSftpPath)
