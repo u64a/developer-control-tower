@@ -29,6 +29,7 @@ namespace ControlTower.Desktop.ViewModels
         private readonly IRestoreOrchestrator _orchestrator;
         private readonly Dispatcher _dispatcher;
 
+        private CancellationTokenSource _scanCts;
         private CancellationTokenSource _restoreCts;
         private List<RestoreRowViewModel> _batch = new List<RestoreRowViewModel>();
 
@@ -183,6 +184,9 @@ namespace ControlTower.Desktop.ViewModels
         {
             if (IsBusy) return;
 
+            using var scan = new CancellationTokenSource();
+            _scanCts = scan;
+            var token = scan.Token;
             IsScanning = true;
             StatusText = string.Empty;
             SummaryText = "Checking the portfolio against local folders…";
@@ -196,14 +200,20 @@ namespace ControlTower.Desktop.ViewModels
                 var (inputs, candidates) = await Task.Run(async () =>
                 {
                     var built = _inputBuilder.Build();
-                    var scanned = await _scanner.ScanAsync(built, CancellationToken.None).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    var scanned = await _scanner.ScanAsync(built, token).ConfigureAwait(false);
                     return (built, scanned);
-                }).ConfigureAwait(true);
+                }, token).ConfigureAwait(true);
+                if (token.IsCancellationRequested) return;
 
                 AppLogger.Info("Restore", $"Scan complete: {candidates.Count} candidate(s) from {inputs.Count} local project(s).");
 
                 var cachesUpdated = WriteCacheUpdates(RestoreInputBuilder.SelectOriginsToCache(inputs, candidates));
-                if (cachesUpdated > 0)
+                if (cachesUpdated == null)
+                {
+                    StatusText = CacheWarning;
+                }
+                else if (cachesUpdated > 0)
                 {
                     PortfolioMutated = true;
                     StatusText = $"Saved {cachesUpdated} origin URL(s) to portfolio.yml for future restores.";
@@ -222,6 +232,7 @@ namespace ControlTower.Desktop.ViewModels
                     Rows.Add(row);
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 AppLogger.Error("Restore", "Scan failed: " + ex.Message);
@@ -229,9 +240,12 @@ namespace ControlTower.Desktop.ViewModels
             }
             finally
             {
+                _scanCts = null;
                 IsScanning = false;
             }
         }
+
+        public void CancelScan() => _scanCts?.Cancel();
 
         public async Task RestoreSelectedAsync()
         {
@@ -276,48 +290,18 @@ namespace ControlTower.Desktop.ViewModels
 
                 IProgress<RestoreRowUpdate> progress = new DispatcherProgress<RestoreRowUpdate>(_dispatcher, update =>
                 {
-                    if (byId.TryGetValue(update.ProjectId, out var row))
+                    if (_restoreCts?.Token == token && byId.TryGetValue(update.ProjectId, out var row) && !row.IsFinished)
                     {
                         row.Apply(update);
                         UpdateOverallProgress();
                     }
                 });
 
-                AppLogger.Info("Restore", $"Restore starting for {selections.Count} row(s).");
-                await Task.Run(() => _orchestrator.RestoreAsync(selections, progress, token)).ConfigureAwait(true);
-
-                // Progress reports are posted to the dispatcher; let the
-                // queued ones land before reading final row states.
+                var interruption = await RunBatchAsync(selections, progress, token);
+                // Drain posted progress even when the batch threw after a successful clone.
                 await _dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
 
-                var toCache = new Dictionary<string, string>(StringComparer.Ordinal);
-                for (int i = 0; i < selected.Count; i++)
-                {
-                    var url = selections[i].Candidate.RemoteUrl;
-                    if (selected[i].State == RestoreRowState.Done && !UrlSanitizer.HasCredentials(url))
-                    {
-                        toCache[selected[i].ProjectId] = url;
-                    }
-                }
-
-                if (selected.Any(r => r.State == RestoreRowState.Done))
-                {
-                    PortfolioMutated = true;
-                }
-                WriteCacheUpdates(toCache);
-
-                StatusText = BuildCompletionStatus(token.IsCancellationRequested);
-                AppLogger.Info("Restore", "Restore complete. " + StatusText);
-            }
-            catch (OperationCanceledException)
-            {
-                StatusText = "Restore cancelled.";
-                AppLogger.Info("Restore", "Restore cancelled by user.");
-            }
-            catch (Exception ex)
-            {
-                StatusText = "Restore failed: " + ex.Message;
-                AppLogger.Error("Restore", "Restore threw: " + ex.Message);
+                FinishBatch(selections, interruption, token.IsCancellationRequested);
             }
             finally
             {
@@ -332,6 +316,48 @@ namespace ControlTower.Desktop.ViewModels
                 _restoreCts = null;
                 IsRestoring = false;
             }
+        }
+
+        private async Task<string> RunBatchAsync(IReadOnlyList<RestoreSelection> selections,
+            IProgress<RestoreRowUpdate> progress, CancellationToken token)
+        {
+            try
+            {
+                AppLogger.Info("Restore", $"Restore starting for {selections.Count} row(s).");
+                await Task.Run(() => _orchestrator.RestoreAsync(selections, progress, token));
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                return "Restore cancelled.";
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Restore", "Restore threw: " + ex.Message);
+                return "Restore failed: " + ex.Message;
+            }
+        }
+
+        private void FinishBatch(IReadOnlyList<RestoreSelection> selections, string interruption, bool cancelled)
+        {
+            var toCache = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 0; i < _batch.Count; i++)
+            {
+                var row = _batch[i];
+                if (row.State is RestoreRowState.Cloning or RestoreRowState.Quarantining)
+                {
+                    row.Apply(new RestoreRowUpdate(row.ProjectId, RestoreRowState.Failed, null, null,
+                        null, "restore/interrupted", interruption ?? "Restore interrupted."));
+                }
+                if (row.State != RestoreRowState.Done) continue;
+                PortfolioMutated = true;
+                var url = selections[i].Candidate.RemoteUrl;
+                if (!UrlSanitizer.HasCredentials(url)) toCache[row.ProjectId] = url;
+            }
+            UpdateOverallProgress();
+            StatusText = interruption ?? BuildCompletionStatus(cancelled);
+            if (WriteCacheUpdates(toCache) == null) StatusText += " " + CacheWarning;
+            AppLogger.Info("Restore", "Restore complete. " + StatusText);
         }
 
         public void CancelRestore()
@@ -391,13 +417,15 @@ namespace ControlTower.Desktop.ViewModels
             OverallProgress = done / _batch.Count * 100.0;
         }
 
-        private int WriteCacheUpdates(IReadOnlyDictionary<string, string> toCache)
+        private const string CacheWarning = "Could not save origin URLs to portfolio.yml.";
+
+        private int? WriteCacheUpdates(IReadOnlyDictionary<string, string> toCache)
         {
             if (toCache == null || toCache.Count == 0) return 0;
             try
             {
                 var current = _portfolioProvider.LoadPortfolio();
-                if (current?.Projects == null) return 0;
+                if (current?.Projects == null) return null;
                 int updated = 0;
                 foreach (var p in current.Projects)
                 {
@@ -417,7 +445,7 @@ namespace ControlTower.Desktop.ViewModels
             catch (Exception ex)
             {
                 AppLogger.Warn("Restore", "Failed to persist origin URL cache: " + ex.Message);
-                return 0;
+                return null;
             }
         }
 
