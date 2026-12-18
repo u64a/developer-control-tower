@@ -1594,7 +1594,11 @@ namespace ControlTower.Desktop.ViewModels
                 return;
             }
 
-            var state = ArchiveStateStore.Load(project.Id);
+            ApplyArchiveStatus(project, ArchiveStateStore.Load(project.Id));
+        }
+
+        private void ApplyArchiveStatus(ProjectOverview project, ArchiveRepoState state)
+        {
             var isCurrentArchiveRoot = IsCurrentArchiveRoot(project, state);
             project.ArchiveStatus = isCurrentArchiveRoot
                 ? DescribeArchiveStatus(state)
@@ -1899,7 +1903,6 @@ namespace ControlTower.Desktop.ViewModels
 
             ArchiveSyncActive = true;
             var succeeded = 0;
-            var failed = 0;
             var noCurrentRelease = 0;
             var upstreamUnavailable = 0;
             var failures = new List<ArchiveSyncFailureDetail>();
@@ -1909,116 +1912,25 @@ namespace ControlTower.Desktop.ViewModels
                 for (var i = 0; i < targets.Count; i++)
                 {
                     var project = targets[i];
-                    ArchiveSyncProgressPercent = targets.Count == 0 ? 0 : (i * 100.0) / targets.Count;
+                    ArchiveSyncProgressPercent = (i * 100.0) / targets.Count;
                     ArchiveSyncStatusText = $"Archiving {i + 1}/{targets.Count} \u2014 {project.DisplayName ?? project.Id}";
-
-                    var progress = new Progress<string>(message =>
+                    var outcome = await SyncArchiveTargetAsync(project, safetyRequest);
+                    if (outcome.Failure != null)
                     {
-                        ArchiveSyncStatusText = $"{project.DisplayName ?? project.Id}: {message}";
-                    });
-
-                    var request = new ArchiveSyncRequest(
-                        project.Id,
-                        project.RemoteUrl,
-                        ArchiveStorageRootPath,
-                        workingSourceInventory);
-
-                    string failureReason = null;
-                    // True only for the "succeeded but incomplete release"
-                    // branch below, where the reloaded state is this very
-                    // attempt's fresh result — never for a Failed result or a
-                    // thrown exception, where the engine may not have
-                    // persisted anything for this attempt at all.
-                    var failureReasonConfirmedCurrent = false;
-
-                    try
-                    {
-                        var result = await ArchiveSyncService.SyncAsync(request, progress, CancellationToken.None);
-                        if (result.Status == ArchiveSyncStatus.UpstreamUnavailable)
-                        {
-                            upstreamUnavailable++;
-                            failed++;
-                            failureReason = string.IsNullOrWhiteSpace(result.Message)
-                                ? "The upstream remote is unavailable."
-                                : result.Message;
-                            failures.Add(new ArchiveSyncFailureDetail(
-                                project.Id,
-                                project.DisplayName ?? project.Id,
-                                failureReason));
-                            AppLogger.Warn(
-                                "Archive",
-                                "Upstream unavailable for '" + (project.DisplayName ?? project.Id) +
-                                "' (" + project.Id + "): " + failureReason);
-                        }
-                        else if (result.Status == ArchiveSyncStatus.Succeeded)
-                        {
-                            var state = ArchiveStateStore?.Load(project.Id);
-                            if (IsCurrentArchiveRoot(project, state) &&
-                                state.ReleaseStatus == ArchiveReleaseStatus.Captured &&
-                                HasCompleteReleaseCapture(state))
-                            {
-                                succeeded++;
-                            }
-                            else if (IsCurrentArchiveRoot(project, state) &&
-                                     state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease)
-                            {
-                                noCurrentRelease++;
-                            }
-                            else
-                            {
-                                failed++;
-                                failureReason = "Archive source synced, but the current release is not completely archived.";
-                                failureReasonConfirmedCurrent = true;
-                                failures.Add(new ArchiveSyncFailureDetail(
-                                    project.Id,
-                                    project.DisplayName ?? project.Id,
-                                    failureReason));
-                                AppLogger.Warn(
-                                    "Archive",
-                                    "Sync completed without a complete release archive for '" +
-                                    (project.DisplayName ?? project.Id) + "' (" + project.Id + ").");
-                            }
-                        }
-                        else
-                        {
-                            failed++;
-                            failureReason = string.IsNullOrWhiteSpace(result.Message)
-                                ? "Archive sync failed for an unspecified reason."
-                                : result.Message;
-                            failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, failureReason));
-                            AppLogger.Warn(
-                                "Archive",
-                                "Sync failed for '" + (project.DisplayName ?? project.Id) + "' (" + project.Id + "): " + failureReason);
-                        }
+                        if (outcome.UpstreamUnavailable) upstreamUnavailable++;
+                        failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, outcome.Failure));
+                        AppLogger.Warn("Archive", "Sync failed for '" + project.Id + "': " + outcome.Failure);
                     }
-                    catch (Exception ex)
+                    else if (outcome.NoCurrentRelease)
                     {
-                        // One repo failing to archive must not abort the rest of the pass,
-                        // but the cause must not be swallowed either.
-                        failed++;
-                        failureReason = ex.Message;
-                        failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, failureReason));
-                        AppLogger.Error(
-                            "Archive",
-                            "Sync threw for '" + (project.DisplayName ?? project.Id) + "' (" + project.Id + ")",
-                            ex);
+                        noCurrentRelease++;
                     }
-                    finally
+                    else
                     {
-                        // A failure this pass must win over whatever the state
-                        // store still has on file (often nothing yet, if the
-                        // engine never got to persist) — the row must show
-                        // *this* run's actionable reason, not a stale/blank
-                        // store-derived "Needs sync".
-                        if (failureReason != null)
-                        {
-                            ApplyFailedSyncResult(project, failureReason, failureReasonConfirmedCurrent);
-                        }
-                        else
-                        {
-                            ApplySeededProject(project);
-                        }
+                        succeeded++;
                     }
+                    RefreshProjectRowDisplay(project);
+                    RebuildTally();
                 }
             }
             finally
@@ -2028,24 +1940,90 @@ namespace ControlTower.Desktop.ViewModels
                     succeeded,
                     noCurrentRelease,
                     upstreamUnavailable,
-                    failed,
                     failures);
                 ArchiveSyncActive = false;
                 SetArchiveSyncOutcome(ArchiveSyncOutcome.Completed(
                     succeeded + noCurrentRelease,
-                    failed,
+                    failures.Count,
                     failures,
                     ArchiveSyncStatusText));
             }
+        }
+
+        private sealed record ArchiveTargetOutcome(string Failure = null, bool UpstreamUnavailable = false,
+            bool NoCurrentRelease = false);
+
+        private async Task<ArchiveTargetOutcome> SyncArchiveTargetAsync(
+            ProjectOverview project, ArchiveSyncSafetyRequest batch)
+        {
+            var active = true;
+            var progress = new Progress<string>(message =>
+            {
+                if (active) ArchiveSyncStatusText = $"{project.DisplayName ?? project.Id}: {message}";
+            });
+            var request = new ArchiveSyncRequest(project.Id, project.RemoteUrl,
+                batch.ArchiveStorageRoot, batch.WorkingSourceInventory);
+            ArchiveSyncResult result;
+            try
+            {
+                result = await ArchiveSyncService.SyncAsync(request, progress, CancellationToken.None)
+                    ?? new ArchiveSyncResult(project.Id, ArchiveSyncStatus.Failed, "Archive sync returned no result.", null);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Archive", "Sync threw for '" + project.Id + "'", ex);
+                result = new ArchiveSyncResult(project.Id, ArchiveSyncStatus.Failed, ex.Message, null);
+            }
+            finally
+            {
+                // A queued progress callback must not replace the next project's status or the final summary.
+                active = false;
+            }
+
+            ArchiveRepoState state = null;
+            try
+            {
+                state = ArchiveStateStore?.Load(project.Id);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Archive", "Could not read archive state for '" + project.Id + "'", ex);
+                if (result.Status == ArchiveSyncStatus.Succeeded)
+                    result = result with { Status = ArchiveSyncStatus.Failed, Message = "Could not read archive state: " + ex.Message };
+            }
+
+            return ApplyArchiveResult(project, result, state);
+        }
+
+        private ArchiveTargetOutcome ApplyArchiveResult(ProjectOverview project, ArchiveSyncResult result,
+            ArchiveRepoState state)
+        {
+            var synced = result.Status == ArchiveSyncStatus.Succeeded;
+            var unavailable = result.Status == ArchiveSyncStatus.UpstreamUnavailable;
+            if (synced && IsCurrentArchiveRoot(project, state) &&
+                (state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease || HasCompleteReleaseCapture(state)))
+            {
+                ApplyArchiveStatus(project, state);
+                return new ArchiveTargetOutcome(NoCurrentRelease: state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease);
+            }
+
+            var reason = synced
+                ? "Archive source synced, but the current release is not completely archived."
+                : result.Message;
+            if (string.IsNullOrWhiteSpace(reason))
+                reason = unavailable ? "The upstream remote is unavailable." : "Archive sync failed for an unspecified reason.";
+
+            ApplyFailedSyncResult(project, state, reason, synced, unavailable);
+            return new ArchiveTargetOutcome(reason, unavailable);
         }
 
         private static string DescribeArchiveSyncCompletion(
             int releasesArchived,
             int noCurrentRelease,
             int upstreamUnavailable,
-            int failed,
             IReadOnlyList<ArchiveSyncFailureDetail> failures)
         {
+            var failed = failures.Count;
             var parts = new List<string>();
             if (releasesArchived > 0)
             {
@@ -2197,31 +2175,28 @@ namespace ControlTower.Desktop.ViewModels
         /// displayed in place of a current, different failure such as a
         /// source-sync error the store had no chance to save.
         /// </param>
-        private void ApplyFailedSyncResult(ProjectOverview project, string reason, bool reasonConfirmedCurrent)
+        private void ApplyFailedSyncResult(ProjectOverview project, ArchiveRepoState state, string reason,
+            bool reasonConfirmedCurrent, bool upstreamUnavailable)
         {
-            if (ArchiveStateStore != null)
+            if (IsCurrentArchiveRoot(project, state))
             {
-                var state = ArchiveStateStore.Load(project.Id);
-                if (IsCurrentArchiveRoot(project, state) &&
-                    (state.UpstreamStatus == ArchiveUpstreamStatus.Unavailable ||
-                     ((state.ReleaseStatus == ArchiveReleaseStatus.Incomplete ||
+                var matchesCurrentFailure = state.UpstreamStatus == ArchiveUpstreamStatus.Unavailable
+                    ? upstreamUnavailable
+                    : (state.ReleaseStatus == ArchiveReleaseStatus.Incomplete ||
                        state.ReleaseStatus == ArchiveReleaseStatus.Unsupported) &&
                       (reasonConfirmedCurrent ||
                        string.Equals(state.LastError, reason, StringComparison.Ordinal) ||
-                       string.Equals(state.LastReleaseError, reason, StringComparison.Ordinal)))))
+                       string.Equals(state.LastReleaseError, reason, StringComparison.Ordinal));
+                if (matchesCurrentFailure)
                 {
                     project.ArchiveStatus = DescribeArchiveStatus(state);
                     project.ArchiveStatusDetail = DescribeArchiveStatusDetail(project, state);
-                    RefreshProjectRowDisplay(project);
-                    RebuildTally();
                     return;
                 }
             }
 
             project.ArchiveStatus = "Error";
             project.ArchiveStatusDetail = reason;
-            RefreshProjectRowDisplay(project);
-            RebuildTally();
         }
 
         /// <summary>

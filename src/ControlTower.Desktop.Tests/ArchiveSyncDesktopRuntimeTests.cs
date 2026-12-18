@@ -20,6 +20,55 @@ namespace ControlTower.Desktop.Tests;
 public sealed class ArchiveSyncDesktopRuntimeTests
 {
     [Fact]
+    public Task ArchiveBatch_UnreadableStateAndStaleProgressCannotHideLaterResults() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("ct-archive-batch-").FullName;
+            try
+            {
+                var projects = new[] { "unreadable", "stale", "complete" }
+                    .Select(id => CreateArchiveProject(id, $"https://example.invalid/{id}.git", "Pending")).ToArray();
+                var states = new SpyArchiveStateStore { UnreadableId = "unreadable" };
+                foreach (var project in projects.Skip(1))
+                {
+                    var path = Path.Combine(root, project.Id);
+                    Directory.CreateDirectory(Path.Combine(path, ".git"));
+                    states.States[project.Id] = new ArchiveRepoState
+                    {
+                        ProjectId = project.Id, ArchivePath = path,
+                        UpstreamStatus = project.Id == "stale" ? ArchiveUpstreamStatus.Unavailable : ArchiveUpstreamStatus.Reachable,
+                        ReleaseStatus = ArchiveReleaseStatus.NoCurrentRelease
+                    };
+                }
+                var sync = new SpyArchiveSyncService
+                {
+                    ResultFactory = request => request.ProjectId == "stale"
+                        ? new(request.ProjectId, ArchiveSyncStatus.Failed, "current failure", null)
+                        : new(request.ProjectId, ArchiveSyncStatus.Succeeded, "ok", null)
+                };
+                var vm = CreateViewModel(projects, sync, new PassThroughSafetyService(), states,
+                    root, ArchiveWorkingSourceInventory.Complete([]));
+                await vm.RunArchiveSyncAsync();
+                sync.LastProgress!.Report("late progress");
+                await Dispatcher.Yield(DispatcherPriority.Background);
+
+                Assert.Equal(3, sync.Requests.Count);
+                Assert.Equal(3, states.LoadCalls);
+                Assert.Equal(1, vm.LastArchiveSyncOutcome!.SucceededCount);
+                Assert.Equal(2, vm.LastArchiveSyncOutcome.FailedCount);
+                Assert.Contains("unreadable", projects[0].ArchiveStatusDetail);
+                Assert.Equal("current failure", projects[1].ArchiveStatusDetail);
+                Assert.Equal("No current release", projects[2].ArchiveStatus);
+                Assert.Equal(vm.LastArchiveSyncOutcome.Message, vm.ArchiveSyncStatusText);
+                Assert.False(vm.ArchiveSyncActive);
+            }
+            finally
+            {
+                TryDeleteDirectory(root);
+            }
+        });
+
+    [Fact]
     public void ArchiveRows_FilterAndSortPreserveSelectionAndCheckedItems()
     {
         var first = CreateArchiveProject("alpha", "", "Needs sync");
@@ -1080,6 +1129,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     private sealed class SpyArchiveSyncService : IArchiveSyncService
     {
         public List<ArchiveSyncRequest> Requests { get; } = new();
+        public IProgress<string>? LastProgress { get; private set; }
         public Func<ArchiveSyncRequest, Exception>? ExceptionFactory { get; set; }
         public Func<ArchiveSyncRequest, ArchiveSyncResult>? ResultFactory { get; set; }
 
@@ -1089,6 +1139,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             CancellationToken ct)
         {
             Requests.Add(request);
+            LastProgress = progress;
 
             var exception = ExceptionFactory?.Invoke(request);
             if (exception != null)
@@ -1106,11 +1157,13 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     {
         public Dictionary<string, ArchiveRepoState> States { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int LoadCalls { get; private set; }
+        public string? UnreadableId { get; init; }
         public int SaveCalls { get; private set; }
 
         public ArchiveRepoState Load(string projectId)
         {
             LoadCalls++;
+            if (projectId == UnreadableId) throw new IOException("unreadable");
             if (States.TryGetValue(projectId, out var state))
             {
                 return state;
