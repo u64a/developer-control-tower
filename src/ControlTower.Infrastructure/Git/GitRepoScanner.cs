@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.Ssh;
@@ -17,6 +18,14 @@ namespace ControlTower.Infrastructure.Git
         private readonly ISshService _sshService;
         private readonly ICredentialStore _credentialStore;
         private readonly IStoreProvider _storeProvider;
+        internal readonly record struct Probe(bool Success, string Output, string Error);
+        private readonly Func<string, string, Probe> _runProcess = RunProcess;
+
+        internal GitRepoScanner(ToolSettings settings, Func<string, string, Probe> runProcess)
+            : this(settings)
+        {
+            _runProcess = runProcess;
+        }
 
         public GitRepoScanner()
             : this(new ToolSettings(), null, null, null)
@@ -57,60 +66,8 @@ namespace ControlTower.Infrastructure.Git
                 return snapshot;
             }
 
-            snapshot.Branch = RunGit(repoPath, "rev-parse --abbrev-ref HEAD");
-            if (string.IsNullOrWhiteSpace(snapshot.Branch) || snapshot.Branch.StartsWith("fatal", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.IsAvailable = false;
-                snapshot.StatusMessage = snapshot.Branch != null &&
-                    snapshot.Branch.Contains("ambiguous argument", StringComparison.OrdinalIgnoreCase)
-                    ? "Empty repository (no commits yet)"
-                    : "Git repo not available";
-                return snapshot;
-            }
-
-            snapshot.IsAvailable = true;
-
-            var porcelain = RunGit(repoPath, "status --porcelain");
-            snapshot.IsDirty = !string.IsNullOrWhiteSpace(porcelain);
-
-            var upstream = RunGit(repoPath, "rev-list --left-right --count HEAD...@{upstream}");
-            if (!string.IsNullOrWhiteSpace(upstream) && !upstream.StartsWith("fatal", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.HasUpstream = true;
-                var pieces = upstream.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (pieces.Length >= 2)
-                {
-                    int ahead;
-                    int behind;
-                    if (int.TryParse(pieces[0], out ahead))
-                    {
-                        snapshot.AheadBy = ahead;
-                    }
-
-                    if (int.TryParse(pieces[1], out behind))
-                    {
-                        snapshot.BehindBy = behind;
-                    }
-                }
-            }
-
-            var lastCommit = RunGit(repoPath, "log -1 --format=%ci");
-            DateTime parsed;
-            if (DateTime.TryParse(lastCommit, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out parsed))
-            {
-                snapshot.LastCommitUtc = parsed.ToUniversalTime();
-            }
-
-            var originUrl = RunGit(repoPath, "remote get-url origin");
-            if (!string.IsNullOrWhiteSpace(originUrl) &&
-                !originUrl.StartsWith("fatal", StringComparison.OrdinalIgnoreCase) &&
-                !originUrl.StartsWith("error", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.OriginUrl = originUrl.Trim();
-            }
-
-            snapshot.StatusMessage = "Repo scan complete";
-            return snapshot;
+            var prefix = "-C \"" + EscapeQuotes(repoPath) + "\" ";
+            return ScanRepository(snapshot, args => _runProcess(_settings.GitCommand, prefix + args), remote: false);
         }
 
         private RepoSnapshot ScanSsh(string sshPath, RepoSnapshot snapshot)
@@ -133,7 +90,14 @@ namespace ControlTower.Infrastructure.Git
             }
 
             // Fallback: shell out to ssh.exe (only works with key-based auth)
-            return ScanSshViaProcess(host, remotePath, snapshot);
+            if (!IsInertUnderOtherShell(remotePath, false))
+            {
+                snapshot.StatusMessage = "SSH target is not valid";
+                return snapshot;
+            }
+            var escapedPath = remotePath.Replace("'", "'\\''");
+            var prefix = "-o BatchMode=yes -o ConnectTimeout=5 " + host + " \"git -C '" + escapedPath + "' ";
+            return ScanRepository(snapshot, args => _runProcess(_settings.SshCommand, prefix + args + "\""), remote: true);
         }
 
         private RepoSnapshot ScanSshViaService(string hostPart, string remotePath, RepoSnapshot snapshot)
@@ -195,106 +159,63 @@ namespace ControlTower.Infrastructure.Git
                 return snapshot;
             }
 
-            // git -C <path> is cross-platform and does not require 'cd /d' (Windows-only).
-            // Run probes separately so optional metadata failures cannot hide a valid repo.
-            var gitC = "git -C " + quotedPath;
-            var branchResult = _sshService.RunCommand(
-                hostname, port, sshUser, password,
-                gitC + " rev-parse --abbrev-ref HEAD");
-
-            if (!branchResult.Success)
+            return ScanRepository(snapshot, args =>
             {
-                snapshot.IsAvailable = false;
-                var errLine = string.IsNullOrWhiteSpace(branchResult.Error)
-                    ? string.Empty : branchResult.Error.Split('\n')[0].Trim();
+                var result = _sshService.RunCommand(hostname, port, sshUser, password, "git -C " + quotedPath + " " + args);
+                return new Probe(result.Success, result.Output, result.Error);
+            }, remote: true);
+        }
 
-                if (errLine.Contains("ambiguous argument", StringComparison.OrdinalIgnoreCase) ||
-                    errLine.Contains("unknown revision", StringComparison.OrdinalIgnoreCase))
-                {
-                    snapshot.StatusMessage = "Empty repository (no commits yet)";
-                }
-                else
-                {
-                    snapshot.StatusMessage = string.IsNullOrWhiteSpace(errLine)
-                        ? "SSH repo unavailable"
-                        : "SSH: " + errLine;
-                }
-
-                return snapshot;
-            }
-
-            var branch = branchResult.Output.Trim();
-            if (string.IsNullOrWhiteSpace(branch) ||
-                branch.StartsWith("fatal", StringComparison.OrdinalIgnoreCase))
+        private static RepoSnapshot ScanRepository(RepoSnapshot snapshot, Func<string, Probe> run, bool remote)
+        {
+            var head = run("rev-parse --abbrev-ref HEAD");
+            var branch = (head.Output ?? string.Empty).Trim();
+            if (!head.Success || branch.Length == 0 || branch.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase))
             {
-                snapshot.IsAvailable = false;
-                snapshot.StatusMessage = branch != null &&
-                    branch.Contains("ambiguous argument", StringComparison.OrdinalIgnoreCase)
-                    ? "Empty repository (no commits yet)"
-                    : "SSH repo unavailable — not a git repository";
+                snapshot.StatusMessage = BranchFailure(head.Success ? branch : head.Error, remote);
                 return snapshot;
             }
 
             snapshot.Branch = branch;
             snapshot.IsAvailable = true;
+            var status = run("status --porcelain");
+            snapshot.IsDirty = status.Success && !string.IsNullOrWhiteSpace(status.Output);
+            ReadUpstream(snapshot, run("rev-list --left-right --count HEAD...@{upstream}"));
+            var log = run("log -1 --format=%ci");
+            if (log.Success && DateTime.TryParse(log.Output, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var parsed))
+                snapshot.LastCommitUtc = parsed.ToUniversalTime();
 
-            var statusResult = _sshService.RunCommand(
-                hostname, port, sshUser, password,
-                gitC + " status --porcelain");
-            if (statusResult.Success)
-            {
-                snapshot.IsDirty = !string.IsNullOrWhiteSpace(statusResult.Output);
-            }
-
-            var upstreamResult = _sshService.RunCommand(
-                hostname, port, sshUser, password,
-                gitC + " rev-list --left-right --count HEAD...@{upstream}");
-            if (upstreamResult.Success)
-            {
-                var pieces = upstreamResult.Output.Split(
-                    new[] { ' ', '\t', '\r', '\n' },
-                    StringSplitOptions.RemoveEmptyEntries);
-                int ahead;
-                int behind;
-                if (pieces.Length >= 2 &&
-                    int.TryParse(pieces[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out ahead) &&
-                    int.TryParse(pieces[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out behind))
-                {
-                    snapshot.HasUpstream = true;
-                    snapshot.AheadBy = ahead;
-                    snapshot.BehindBy = behind;
-                }
-            }
-
-            var lastCommitResult = _sshService.RunCommand(
-                hostname, port, sshUser, password,
-                gitC + " log -1 --format=%ci");
-            if (lastCommitResult.Success)
-            {
-                DateTime parsed;
-                if (DateTime.TryParse(lastCommitResult.Output.Trim(), CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeLocal, out parsed))
-                {
-                    snapshot.LastCommitUtc = parsed.ToUniversalTime();
-                }
-            }
-
-            var originResult = _sshService.RunCommand(
-                hostname, port, sshUser, password,
-                gitC + " remote get-url origin");
-            if (originResult.Success)
-            {
-                var origin = originResult.Output.Trim();
-                if (!string.IsNullOrWhiteSpace(origin) &&
-                    !origin.StartsWith("fatal", StringComparison.OrdinalIgnoreCase) &&
-                    !origin.StartsWith("error", StringComparison.OrdinalIgnoreCase))
-                {
-                    snapshot.OriginUrl = origin;
-                }
-            }
-
-            snapshot.StatusMessage = "Remote SSH repo scan complete";
+            var origin = run("remote get-url origin");
+            var url = origin.Output?.Trim();
+            if (origin.Success && !string.IsNullOrWhiteSpace(url) &&
+                !url.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase) &&
+                !url.StartsWith("error:", StringComparison.OrdinalIgnoreCase))
+                snapshot.OriginUrl = url;
+            snapshot.StatusMessage = remote ? "Remote SSH repo scan complete" : "Repo scan complete";
             return snapshot;
+        }
+
+        private static string BranchFailure(string error, bool remote)
+        {
+            var line = (error ?? string.Empty).Split('\n')[0].Trim();
+            if (line.Contains("ambiguous argument", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("unknown revision", StringComparison.OrdinalIgnoreCase))
+                return "Empty repository (no commits yet)";
+            if (!remote) return "Git repo not available";
+            return line.Length == 0 ? "SSH repo unavailable" : "SSH: " + line;
+        }
+
+        private static void ReadUpstream(RepoSnapshot snapshot, Probe upstream)
+        {
+            if (!upstream.Success) return;
+            var pieces = upstream.Output.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (pieces.Length != 2 ||
+                !int.TryParse(pieces[0], NumberStyles.None, CultureInfo.InvariantCulture, out var ahead) ||
+                !int.TryParse(pieces[1], NumberStyles.None, CultureInfo.InvariantCulture, out var behind))
+                return;
+            snapshot.HasUpstream = true;
+            snapshot.AheadBy = ahead;
+            snapshot.BehindBy = behind;
         }
 
         private RepoStore FindMatchingStore(string hostname, string user)
@@ -321,66 +242,6 @@ namespace ControlTower.Infrastructure.Git
             return stores.FirstOrDefault(s =>
                 s.IsSsh &&
                 string.Equals(s.Host, hostname, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private RepoSnapshot ScanSshViaProcess(string host, string remotePath, RepoSnapshot snapshot)
-        {
-            snapshot.Branch = RunSshGit(host, remotePath, "rev-parse --abbrev-ref HEAD");
-            if (string.IsNullOrWhiteSpace(snapshot.Branch) ||
-                snapshot.Branch.StartsWith("fatal", StringComparison.OrdinalIgnoreCase) ||
-                snapshot.Branch.StartsWith("ssh:", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.IsAvailable = false;
-                snapshot.StatusMessage = snapshot.Branch != null &&
-                    snapshot.Branch.Contains("ambiguous argument", StringComparison.OrdinalIgnoreCase)
-                    ? "Empty repository (no commits yet)"
-                    : "SSH repo unavailable";
-                return snapshot;
-            }
-
-            snapshot.IsAvailable = true;
-
-            var porcelain = RunSshGit(host, remotePath, "status --porcelain");
-            snapshot.IsDirty = !string.IsNullOrWhiteSpace(porcelain);
-
-            var upstream = RunSshGit(host, remotePath, "rev-list --left-right --count HEAD...@{upstream}");
-            if (!string.IsNullOrWhiteSpace(upstream) && !upstream.StartsWith("fatal", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.HasUpstream = true;
-                var pieces = upstream.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (pieces.Length >= 2)
-                {
-                    int ahead;
-                    int behind;
-                    if (int.TryParse(pieces[0], out ahead))
-                    {
-                        snapshot.AheadBy = ahead;
-                    }
-
-                    if (int.TryParse(pieces[1], out behind))
-                    {
-                        snapshot.BehindBy = behind;
-                    }
-                }
-            }
-
-            var lastCommit = RunSshGit(host, remotePath, "log -1 --format=%ci");
-            DateTime parsed;
-            if (DateTime.TryParse(lastCommit, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out parsed))
-            {
-                snapshot.LastCommitUtc = parsed.ToUniversalTime();
-            }
-
-            var originUrl = RunSshGit(host, remotePath, "remote get-url origin");
-            if (!string.IsNullOrWhiteSpace(originUrl) &&
-                !originUrl.StartsWith("fatal", StringComparison.OrdinalIgnoreCase) &&
-                !originUrl.StartsWith("error", StringComparison.OrdinalIgnoreCase))
-            {
-                snapshot.OriginUrl = originUrl.Trim();
-            }
-
-            snapshot.StatusMessage = "Remote SSH repo scan complete";
-            return snapshot;
         }
 
         private static bool IsSshPath(string repoPath)
@@ -438,23 +299,6 @@ namespace ControlTower.Infrastructure.Git
             return false;
         }
 
-        private string RunGit(string repoPath, string arguments)
-        {
-            return RunProcess(_settings.GitCommand, "-C \"" + EscapeQuotes(repoPath) + "\" " + arguments);
-        }
-
-        private string RunSshGit(string host, string remotePath, string gitArguments)
-        {
-            if (!IsSafeHost(host) || !IsSafeRemotePath(remotePath) || !IsInertUnderOtherShell(remotePath, false))
-            {
-                return "SSH target is not valid";
-            }
-
-            var escapedPath = remotePath.Replace("'", "'\\''");
-            var arguments = "-o BatchMode=yes -o ConnectTimeout=5 " + host + " \"git -C '" + escapedPath + "' " + gitArguments + "\"";
-            return RunProcess(_settings.SshCommand, arguments);
-        }
-
         private static bool IsSafeHost(string host)
         {
             // A leading '-' would reach ssh.exe as an option, not a host.
@@ -488,11 +332,11 @@ namespace ControlTower.Infrastructure.Git
             return (value ?? string.Empty).Replace("\"", "\\\"");
         }
 
-        private static string RunProcess(string fileName, string arguments)
+        private static Probe RunProcess(string fileName, string arguments)
         {
             if (string.IsNullOrWhiteSpace(fileName))
             {
-                return string.Empty;
+                return new Probe(false, "", "");
             }
 
             var psi = new ProcessStartInfo();
@@ -503,37 +347,34 @@ namespace ControlTower.Infrastructure.Git
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
 
-            const int timeoutMs = 15000;
-
             try
             {
                 using (var process = Process.Start(psi))
                 {
                     if (process == null)
                     {
-                        return string.Empty;
+                        return new Probe(false, "", "");
                     }
 
-                    var output = process.StandardOutput.ReadToEnd().Trim();
-                    var error = process.StandardError.ReadToEnd().Trim();
-
-                    if (!process.WaitForExit(timeoutMs))
+                    var output = process.StandardOutput.ReadToEndAsync();
+                    var error = process.StandardError.ReadToEndAsync();
+                    try
                     {
-                        try { process.Kill(); } catch { }
-                        return "Command timed out";
+                        Task.WhenAll(output, error, process.WaitForExitAsync())
+                            .WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
                     }
-
-                    if (!string.IsNullOrWhiteSpace(output))
+                    catch (TimeoutException)
                     {
-                        return output;
+                        try { process.Kill(entireProcessTree: true); } catch { }
+                        return new Probe(false, "", "Command timed out");
                     }
 
-                    return error;
+                    return new Probe(process.ExitCode == 0, output.Result, error.Result);
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                return ex.Message;
+                return new Probe(false, "", "Could not run Git command");
             }
         }
     }
