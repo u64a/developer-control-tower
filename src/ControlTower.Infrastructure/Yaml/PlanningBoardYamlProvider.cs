@@ -67,103 +67,12 @@ namespace ControlTower.Infrastructure.Yaml
                     return result;
                 }
 
-                var productNode = GetMapping(roadmapNode, "product");
-                if (productNode != null)
-                {
-                    result.Summary.Title = GetScalar(productNode, "name");
-
-                    var mission = GetScalar(productNode, "primary_mission");
-                    if (!string.IsNullOrWhiteSpace(mission) && mission != ">")
-                    {
-                        result.Summary.Summary = mission;
-                    }
-                }
-
-                // v2.1: prefer current_state.current_focus prose for the summary line
-                // because it describes what is happening right now rather than the
-                // static product mission.
-                var currentStateNode = GetMapping(roadmapNode, "current_state");
-                if (currentStateNode != null)
-                {
-                    var currentFocus = GetScalar(currentStateNode, "current_focus");
-                    if (!string.IsNullOrWhiteSpace(currentFocus) && currentFocus != ">")
-                    {
-                        result.Summary.Summary = currentFocus;
-                    }
-                }
-
-                var wavesNode = GetSequence(roadmapNode, "waves");
-                if (wavesNode != null)
-                {
-                    foreach (var waveItem in wavesNode.Children)
-                    {
-                        var waveMap = waveItem as YamlMappingNode;
-                        if (waveMap == null)
-                        {
-                            continue;
-                        }
-
-                        var wave = new PlanningNodeSummary
-                        {
-                            Id = GetScalar(waveMap, "id"),
-                            Title = GetScalar(waveMap, "name"),
-                            Status = GetScalar(waveMap, "status")
-                        };
-
-                        var objective = GetScalar(waveMap, "objective");
-                        if (!string.IsNullOrWhiteSpace(objective) && objective != ">")
-                        {
-                            wave.Subtitle = objective;
-                        }
-
-                        var featuresNode = GetSequence(waveMap, "features");
-                        if (featuresNode != null)
-                        {
-                            foreach (var featureItem in featuresNode.Children)
-                            {
-                                var featureMap = featureItem as YamlMappingNode;
-                                if (featureMap == null)
-                                {
-                                    continue;
-                                }
-
-                                var feature = new PlanningNodeSummary
-                                {
-                                    Id = GetScalar(featureMap, "id"),
-                                    Title = GetScalar(featureMap, "name"),
-                                    Status = GetScalar(featureMap, "status"),
-                                    Subtitle = GetScalar(featureMap, "priority")
-                                };
-
-                                var workItemsNode = GetSequence(featureMap, "work_items");
-                                if (workItemsNode != null)
-                                {
-                                    foreach (var wiItem in workItemsNode.Children)
-                                    {
-                                        var wiMap = wiItem as YamlMappingNode;
-                                        if (wiMap == null)
-                                        {
-                                            continue;
-                                        }
-
-                                        var workItem = new PlanningNodeSummary
-                                        {
-                                            Id = GetScalar(wiMap, "id"),
-                                            Title = GetScalar(wiMap, "title"),
-                                            Subtitle = GetScalar(wiMap, "area")
-                                        };
-
-                                        feature.Children.Add(workItem);
-                                    }
-                                }
-
-                                wave.Children.Add(feature);
-                            }
-                        }
-
-                        result.Summary.Nodes.Add(wave);
-                    }
-                }
+                var product = GetMapping(roadmapNode, "product");
+                result.Summary.Title = GetScalar(product, "name");
+                result.Summary.Summary = Prose(GetMapping(roadmapNode, "current_state"), "current_focus")
+                    ?? Prose(product, "primary_mission") ?? string.Empty;
+                foreach (var wave in Entries(roadmapNode, "waves"))
+                    result.Summary.Nodes.Add(ReadWave(wave));
             }
             catch (Exception ex)
             {
@@ -203,19 +112,48 @@ namespace ControlTower.Infrastructure.Yaml
             return null;
         }
 
-        private static YamlSequenceNode GetSequence(YamlMappingNode parent, string key)
+        private static PlanningNodeSummary ReadWave(YamlMappingNode mapping)
         {
-            YamlNode value;
-            if (parent.Children.TryGetValue(new YamlScalarNode(key), out value))
+            var wave = ReadNode(mapping, Prose(mapping, "objective") ?? string.Empty);
+            foreach (var entry in Entries(mapping, "features"))
             {
-                return value as YamlSequenceNode;
+                var feature = ReadNode(entry, GetScalar(entry, "priority"));
+                foreach (var item in Entries(entry, "work_items"))
+                {
+                    feature.Children.Add(new PlanningNodeSummary
+                    {
+                        Id = GetScalar(item, "id"),
+                        Title = GetScalar(item, "title"),
+                        Subtitle = GetScalar(item, "area")
+                    });
+                }
+                wave.Children.Add(feature);
             }
+            return wave;
+        }
 
-            return null;
+        private static PlanningNodeSummary ReadNode(YamlMappingNode entry, string subtitle) => new()
+        {
+            Id = GetScalar(entry, "id"),
+            Title = GetScalar(entry, "name"),
+            Status = GetScalar(entry, "status"),
+            Subtitle = subtitle
+        };
+
+        private static IEnumerable<YamlMappingNode> Entries(YamlMappingNode parent, string key) =>
+            parent.Children.TryGetValue(new YamlScalarNode(key), out var value) && value is YamlSequenceNode sequence
+                ? sequence.Children.OfType<YamlMappingNode>()
+                : Enumerable.Empty<YamlMappingNode>();
+
+        private static string Prose(YamlMappingNode parent, string key)
+        {
+            var text = GetScalar(parent, key);
+            return string.IsNullOrWhiteSpace(text) || text == ">" ? null : text;
         }
 
         private static string GetScalar(YamlMappingNode parent, string key)
         {
+            if (parent == null) return string.Empty;
             YamlNode value;
             if (parent.Children.TryGetValue(new YamlScalarNode(key), out value))
             {
