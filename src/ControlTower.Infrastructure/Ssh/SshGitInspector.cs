@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.Ssh;
+using ControlTower.Infrastructure.Git;
 
 namespace ControlTower.Infrastructure.Ssh
 {
@@ -193,22 +194,17 @@ namespace ControlTower.Infrastructure.Ssh
         {
             ct.ThrowIfCancellationRequested();
 
-            var modified = new List<string>();
-            var staged = new List<string>();
-            var untracked = new List<string>();
             var ignored = new List<string>();
-            int? ahead = null;
-            int? behind = null;
 
             if (string.IsNullOrWhiteSpace(remotePath))
             {
-                return new GitStatusBuckets(modified, staged, untracked, ignored, ahead, behind);
+                return new GitStatusBuckets([], [], [], ignored, null, null);
             }
 
             if (!TryDetectRemoteIsWindows(
                 host, port, user, password, out var remoteIsWindows, out _))
             {
-                return new GitStatusBuckets(modified, staged, untracked, ignored, ahead, behind);
+                return new GitStatusBuckets([], [], [], ignored, null, null);
             }
             string quotedPath = remoteIsWindows
                 ? SshCommandQuoter.QuoteWindows(remotePath)
@@ -217,17 +213,7 @@ namespace ControlTower.Infrastructure.Ssh
             var statusRun = _ssh.RunCommand(host, port, user, password,
                 $"git -C {quotedPath} status --porcelain=v2 --branch --untracked-files=normal");
 
-            if (statusRun.Success)
-            {
-                ParsePorcelainV2(
-                    statusRun.Output,
-                    modified,
-                    staged,
-                    untracked,
-                    ref ahead,
-                    ref behind,
-                    out _);
-            }
+            var status = PorcelainStatus.Parse(SplitLines(statusRun.Success ? statusRun.Output : string.Empty));
 
             var ignoredRun = _ssh.RunCommand(host, port, user, password,
                 $"git -C {quotedPath} ls-files --others --ignored --exclude-standard");
@@ -243,7 +229,7 @@ namespace ControlTower.Infrastructure.Ssh
                 }
             }
 
-            return new GitStatusBuckets(modified, staged, untracked, ignored, ahead, behind);
+            return status.ToBuckets(ignored);
         }
 
         private RelocationGitState ReadRelocationStateCore(
@@ -310,45 +296,11 @@ namespace ControlTower.Infrastructure.Ssh
                     remoteIsWindows);
             }
 
-            var modified = new List<string>();
-            var staged = new List<string>();
-            var untracked = new List<string>();
             var ignored = new List<string>();
-            int? ahead = null;
-            int? behind = null;
-            if (!ParsePorcelainV2(
-                statusRun.Output,
-                modified,
-                staged,
-                untracked,
-                ref ahead,
-                ref behind,
-                out var statusParseError))
+            var status = PorcelainStatus.Parse(SplitLines(statusRun.Output));
+            if (status.RelocationError(branch) is string statusParseError)
             {
                 return RelocationGitState.Failure(statusParseError, remoteIsWindows);
-            }
-            ParseBranchHeaders(statusRun.Output, out var statusBranch, out var upstream);
-
-            if (!string.Equals(statusBranch, branch, StringComparison.Ordinal))
-            {
-                return RelocationGitState.Failure(
-                    "Source status did not confirm the checked-out branch.",
-                    remoteIsWindows);
-            }
-
-            var expectedUpstream = "origin/" + branch;
-            if (!string.Equals(upstream, expectedUpstream, StringComparison.Ordinal))
-            {
-                return RelocationGitState.Failure(
-                    $"Source branch '{branch}' must track '{expectedUpstream}'.",
-                    remoteIsWindows);
-            }
-
-            if (!ahead.HasValue || !behind.HasValue)
-            {
-                return RelocationGitState.Failure(
-                    "Source ahead/behind counts relative to origin could not be established.",
-                    remoteIsWindows);
             }
 
             var ignoredRun = _ssh.RunCommand(host, port, user, password,
@@ -389,11 +341,11 @@ namespace ControlTower.Infrastructure.Ssh
             return new RelocationGitState(
                 true,
                 string.Empty,
-                new GitStatusBuckets(modified, staged, untracked, ignored, ahead, behind),
+                status.ToBuckets(ignored),
                 branch,
                 headSha.ToLowerInvariant(),
                 originHeadSha,
-                upstream,
+                status.Upstream,
                 remoteIsWindows)
             {
                 IgnoredFilesInventoryComplete = ignoredInventoryComplete
@@ -580,147 +532,6 @@ namespace ControlTower.Infrastructure.Ssh
                     PushUrl: string.IsNullOrEmpty(kvp.Value.push) ? kvp.Value.fetch : kvp.Value.push));
             }
             return result;
-        }
-
-        private static bool ParsePorcelainV2(
-            string stdout,
-            List<string> modified,
-            List<string> staged,
-            List<string> untracked,
-            ref int? ahead,
-            ref int? behind,
-            out string error)
-        {
-            error = string.Empty;
-
-            foreach (var line in SplitLines(stdout))
-            {
-                if (string.IsNullOrEmpty(line)) continue;
-
-                // # branch.ab +<ahead> -<behind>
-                if (line.StartsWith("# branch.ab ", StringComparison.Ordinal))
-                {
-                    var rest = line.Substring("# branch.ab ".Length).Trim();
-                    var parts = rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 2)
-                    {
-                        var aPart = parts[0].TrimStart('+');
-                        var bPart = parts[1].TrimStart('-');
-                        if (int.TryParse(aPart, out var a)) ahead = a;
-                        if (int.TryParse(bPart, out var b)) behind = b;
-                    }
-
-                    continue;
-                }
-
-                var prefix = line[0];
-                if (prefix == '#') continue;
-                if (line.Length < 2)
-                {
-                    if (string.IsNullOrEmpty(error))
-                    {
-                        error = "Source status contained a malformed porcelain-v2 record.";
-                    }
-                    continue;
-                }
-
-                if (prefix == '?')
-                {
-                    var p = line.Length > 2 ? line.Substring(2) : string.Empty;
-                    if (!string.IsNullOrEmpty(p))
-                    {
-                        untracked.Add(p);
-                    }
-                    else if (string.IsNullOrEmpty(error))
-                    {
-                        error = "Source status contained a malformed porcelain-v2 record.";
-                    }
-                    continue;
-                }
-
-                if (prefix == '!')
-                {
-                    continue;
-                }
-
-                if (prefix == '1' || prefix == '2' || prefix == 'u')
-                {
-                    var parts = line.Split(' ');
-                    int minimumParts = prefix == 'u' ? 11 : 9;
-                    if (parts.Length < minimumParts)
-                    {
-                        if (string.IsNullOrEmpty(error))
-                        {
-                            error = "Source status contained a malformed porcelain-v2 record.";
-                        }
-                        continue;
-                    }
-
-                    var xy = parts[1];
-                    if (xy.Length < 2)
-                    {
-                        if (string.IsNullOrEmpty(error))
-                        {
-                            error = "Source status contained a malformed porcelain-v2 record.";
-                        }
-                        continue;
-                    }
-
-                    char x = xy[0];
-                    char y = xy[1];
-
-                    int pathStart = prefix == '1' ? 8 : prefix == '2' ? 9 : 10;
-                    var path = string.Join(' ', parts, pathStart, parts.Length - pathStart);
-                    var tabIdx = path.IndexOf('\t');
-                    if (tabIdx >= 0)
-                    {
-                        path = path.Substring(0, tabIdx);
-                    }
-                    if (string.IsNullOrEmpty(path))
-                    {
-                        if (string.IsNullOrEmpty(error))
-                        {
-                            error = "Source status contained a malformed porcelain-v2 record.";
-                        }
-                        continue;
-                    }
-
-                    if (prefix == 'u')
-                    {
-                        staged.Add(path);
-                        modified.Add(path);
-                        continue;
-                    }
-
-                    if (x != '.' && x != '?') staged.Add(path);
-                    if (y != '.' && y != '?') modified.Add(path);
-                    continue;
-                }
-
-                if (string.IsNullOrEmpty(error))
-                {
-                    error = "Source status contained an unsupported porcelain-v2 record type.";
-                }
-            }
-
-            return string.IsNullOrEmpty(error);
-        }
-
-        private static void ParseBranchHeaders(string stdout, out string branch, out string upstream)
-        {
-            branch = string.Empty;
-            upstream = string.Empty;
-            foreach (var line in SplitLines(stdout))
-            {
-                if (line.StartsWith("# branch.head ", StringComparison.Ordinal))
-                {
-                    branch = line.Substring("# branch.head ".Length).Trim();
-                }
-                else if (line.StartsWith("# branch.upstream ", StringComparison.Ordinal))
-                {
-                    upstream = line.Substring("# branch.upstream ".Length).Trim();
-                }
-            }
         }
 
         private static bool TryReadLsRemoteSha(string stdout, string expectedRef, out string sha)

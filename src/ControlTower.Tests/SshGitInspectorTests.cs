@@ -142,6 +142,39 @@ public class SshGitInspectorTests
     }
 
     [Fact]
+    public async Task ReadStatusAsync_KeepsRenameAndUntrackedPathsAfterMalformedRecord()
+    {
+        var ssh = new FakeSshService();
+        ssh.Map("status --porcelain=v2", SshResult.Ok(
+            "# branch.ab +1 -unknown\n" +
+            "1 M\n" +
+            "2 RM N... 100644 100644 100644 abc def R100 new name.txt\told name.txt\n" +
+            "? more files/new file.txt\n"));
+        ssh.MapDefault(SshResult.Ok(""));
+
+        var status = await new SshGitInspector(ssh).ReadStatusAsync("h", 22, "u", "p", "/srv/foo", CancellationToken.None);
+
+        Assert.Null(status.AheadOfOrigin);
+        Assert.Null(status.BehindOrigin);
+        Assert.Equal("new name.txt", Assert.Single(status.Modified));
+        Assert.Equal("new name.txt", Assert.Single(status.Staged));
+        Assert.Equal("more files/new file.txt", Assert.Single(status.UntrackedNotIgnored));
+    }
+
+    [Theory]
+    [InlineData("# branch.ab +0 -unknown\n# branch.ab +unknown -0\n")]
+    [InlineData("# branch.ab +0 +0\n")]
+    public async Task ReadRelocationStateAsync_RejectsMalformedOrPartialCountPairs(string counts)
+    {
+        var ssh = CreateRelocationSsh(CleanRelocationStatus().Replace("# branch.ab +0 -0\n", counts));
+        var state = await new SshGitInspector(ssh).ReadRelocationStateAsync(
+            "h", 22, "u", "p", "/srv/foo", CancellationToken.None);
+
+        Assert.False(state.Success);
+        Assert.Contains("ahead/behind", state.ErrorMessage);
+    }
+
+    [Fact]
     public async Task ReadStatusAsync_NoUpstream_LeavesAheadBehindNull()
     {
         var ssh = new FakeSshService();
