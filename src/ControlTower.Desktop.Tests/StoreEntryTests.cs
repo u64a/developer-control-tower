@@ -1,5 +1,6 @@
 using System.Windows.Controls;
 using System.Windows.Data;
+using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Desktop.ViewModels;
 
@@ -7,6 +8,43 @@ namespace ControlTower.Desktop.Tests;
 
 public sealed class StoreEntryTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstConnection_RetriesOnceAfterConfirmationAndIgnoresAClosedWindow(bool closeDuringRetry)
+    {
+        var attempts = 0;
+        var active = true;
+        var saved = new List<string>();
+        var result = await SettingsWindow.TestStoreAsync(() =>
+        {
+            if (++attempts == 1) return SshResult.Fail("ssh/host-key-unconfirmed", "First connection");
+            active = !closeDuringRetry;
+            return SshResult.Ok();
+        }, () => "fingerprint", value => value == "fingerprint",
+            value => { saved.Add(value); return null!; }, () => active);
+
+        Assert.Equal("fingerprint", Assert.Single(saved));
+        Assert.Equal(2, attempts);
+        if (closeDuringRetry) Assert.Null(result);
+        else Assert.True(result.Success);
+    }
+
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("fingerprint", false)]
+    public async Task FirstConnection_NeverPersistsOrRetriesWithoutFingerprintAndConsent(string fingerprint, bool consent)
+    {
+        var attempts = 0;
+        var result = await SettingsWindow.TestStoreAsync(() =>
+        {
+            attempts++;
+            return SshResult.Fail("ssh/host-key-unconfirmed", "First connection");
+        }, () => fingerprint, _ => consent, _ => throw new InvalidOperationException(), () => true);
+        Assert.Null(result);
+        Assert.Equal(1, attempts);
+    }
+
     [Fact]
     public Task SwitchingDrafts_KeepsEditsSeparateUntilSave() =>
         StaDispatcher.RunAsync(() =>

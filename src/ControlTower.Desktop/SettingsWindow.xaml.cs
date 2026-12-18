@@ -507,69 +507,53 @@ namespace ControlTower.Desktop
             CredentialStatusText.Foreground = FindResource("SecondaryTextBrush") as System.Windows.Media.Brush
                 ?? CredentialStatusText.Foreground;
 
+            bool StillSelected() => IsLoaded && ReferenceEquals(StoreListBox.SelectedItem, selected);
+
             try
             {
-                var result = await Task.Run(() => _sshService.TestConnection(host, port, user, password))
-                    .ConfigureAwait(true);
-                if (!IsLoaded) return;
-
-                if (result.Success)
+                var result = await TestStoreAsync(
+                    () => _sshService.TestConnection(host, port, user, password),
+                    () => CaptureHostFingerprint(host, port, user, password),
+                    fingerprint => PromptTrustHost(host, port, fingerprint),
+                    fingerprint => PersistTrustedHostKey(host, port, fingerprint, out var error) ? null : error,
+                    StillSelected);
+                if (!StillSelected()) return;
+                if (result == null)
+                {
+                    CredentialStatusText.Text = "Connection cancelled. Host key not trusted.";
+                }
+                else if (result.Success)
                 {
                     ShowConnectionSuccess();
-                    return;
                 }
-
-                // ADR-005: first-time host. Offer explicit user confirmation
-                // and persist the fingerprint via the host-key catalog only
-                // after the user agrees to trust it.
-                if (string.Equals(result.Code, "ssh/host-key-unconfirmed", StringComparison.Ordinal))
-                {
-                    var fingerprint = await Task.Run(
-                        () => CaptureHostFingerprint(host, port, user, password)).ConfigureAwait(true);
-
-                    if (!IsLoaded) return;
-                    if (PromptTrustHost(host, port, fingerprint))
-                    {
-                        if (PersistTrustedHostKey(host, port, fingerprint, out var persistError))
-                        {
-                            var retry = await Task.Run(
-                                () => _sshService.TestConnection(host, port, user, password))
-                                .ConfigureAwait(true);
-
-                            if (retry.Success)
-                            {
-                                ShowConnectionSuccess();
-                            }
-                            else
-                            {
-                                ShowConnectionFailure(retry);
-                            }
-                        }
-                        else
-                        {
-                            ShowConnectionFailure(SshResult.Fail("ssh/host-key-persist-failed", persistError));
-                        }
-                    }
-                    else
-                    {
-                        CredentialStatusText.Text = "Connection cancelled. Host key not trusted.";
-                        CredentialStatusText.Foreground = FindResource("SecondaryTextBrush") as System.Windows.Media.Brush
-                            ?? CredentialStatusText.Foreground;
-                    }
-                    return;
-                }
-
-                ShowConnectionFailure(result);
+                else ShowConnectionFailure(result);
             }
             catch (Exception)
             {
-                ShowConnectionFailure(SshResult.Fail("The connection test could not be completed."));
+                if (StillSelected()) ShowConnectionFailure(SshResult.Fail("The connection test could not be completed."));
             }
             finally
             {
                 TestConnectionProgress.Visibility = Visibility.Collapsed;
                 StoreListBox.IsEnabled = StoreActions.IsEnabled = StoreDetailPanel.IsEnabled = true;
             }
+        }
+
+        internal static async Task<SshResult> TestStoreAsync(Func<SshResult> test, Func<string> capture,
+            Func<string, bool> confirm, Func<string, string> persist, Func<bool> stillSelected)
+        {
+            var result = await Task.Run(test);
+            if (!stillSelected()) return null;
+            if (result.Success || result.Code != "ssh/host-key-unconfirmed") return result;
+
+            var fingerprint = await Task.Run(capture);
+            if (!stillSelected() || !confirm(fingerprint) || string.IsNullOrWhiteSpace(fingerprint) || !stillSelected())
+                return null;
+
+            var error = persist(fingerprint);
+            if (error != null) return SshResult.Fail("ssh/host-key-persist-failed", error);
+            var retry = await Task.Run(test);
+            return stillSelected() ? retry : null;
         }
 
         private void ShowConnectionSuccess()
@@ -663,9 +647,9 @@ namespace ControlTower.Desktop
                 }
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                error = ex.Message;
+                error = "Could not save the trusted host key.";
                 return false;
             }
         }
