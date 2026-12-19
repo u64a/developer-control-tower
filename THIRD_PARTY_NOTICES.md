@@ -12,7 +12,7 @@ the committed `packages*.lock.json` files.
 | SSH.NET | 2026.0.1 | MIT | Renci, Oleg Kapeljushnik, Gert Driesen and contributors |
 | BouncyCastle.Cryptography | 2.7.0 | MIT | The Legion of the Bouncy Castle Inc. |
 | Velopack | 1.2.161 | MIT | Caelan Sayler; Velopack Ltd. |
-| YamlDotNet | 18.1.0 | MIT | Antoine Aubry and contributors |
+| YamlDotNet | 18.1.1 | MIT | Antoine Aubry and contributors |
 
 The authoritative .NET Runtime 10.0.16 licence and third-party notices are
 redistributed without modification at:
@@ -32,7 +32,7 @@ Component licence provenance:
   <https://github.com/bcgit/bc-csharp/blob/release-2.7.0/crypto/License.html>
 - Velopack: <https://github.com/velopack/velopack/blob/1.2.161/LICENSE>
 - YamlDotNet:
-  <https://github.com/aaubry/YamlDotNet/blob/v18.1.0/LICENSE.txt>
+  <https://github.com/aaubry/YamlDotNet/blob/v18.1.1/LICENSE.txt>
 - Microsoft.Extensions:
   <https://github.com/dotnet/runtime/blob/v10.0.16/LICENSE.TXT>
 - Omarchy theme colour palettes (adapted in
