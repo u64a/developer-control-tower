@@ -40,8 +40,47 @@ jobs:
         shell: pwsh
         run: .\Test-PublicSourceBoundary.ps1
 
-      - name: Restore locked dependencies
-        run: dotnet restore DeveloperControlTower.sln --locked-mode --nologo
+      - name: Restore locked solution and release dependencies
+        id: restore
+        shell: pwsh
+        run: |
+          .\Restore-Dependencies.ps1
+          $dirty = git status --porcelain
+          if ($dirty) {
+            throw "Locked restore changed the checkout:`n$dirty"
+          }
+
+      # Dependabot can miss downstream projects and the separate release graphs.
+      # Offer a patch without writing to the PR or building against unlocked inputs.
+      - name: Prepare Dependabot lock file patch
+        id: refresh
+        if: >-
+          failure() && steps.restore.outcome == 'failure' &&
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          startsWith(github.head_ref, 'dependabot/nuget/')
+        shell: pwsh
+        run: |
+          .\Restore-Dependencies.ps1 -UpdateLocks
+          $patch = Join-Path $env:RUNNER_TEMP 'dependency-locks.patch'
+          git diff --output="$patch" -- 'src/*/packages*.lock.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not generate lock file patch.' }
+          if ((Get-Item -LiteralPath $patch).Length -gt 0) {
+            'patch=true' >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Upload lock file patch for review
+        if: failure() && steps.refresh.outputs.patch == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-locks
+          path: ${{ runner.temp }}/dependency-locks.patch
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check third-party notices against release dependencies
+        if: success() || (failure() && steps.refresh.outcome == 'success')
+        shell: pwsh
+        run: .\Test-ThirdPartyNotices.ps1
 
       - name: Build
         run: dotnet build DeveloperControlTower.sln -c Release --no-restore --nologo
@@ -72,34 +111,6 @@ jobs:
           $dirty = git status --porcelain
           if ($dirty) {
             throw "Restore or publish modified tracked files (lock files must stay unchanged):`n$dirty"
-          }
-
-      # The six RID lock files are only consumed by Build-ReleasePackages.ps1,
-      # so nothing here would otherwise notice them going stale. Dependabot
-      # updates Directory.Packages.props and the base lock files but has no
-      # knowledge of the RID ones, which leaves the central version and the RID
-      # graph disagreeing and fails the release restore with NU1004 -- long
-      # after the change that caused it was merged. This mirrors the release
-      # script's RID restore so that drift surfaces on the pull request.
-      - name: Verify RID lock files are current
-        shell: pwsh
-        run: |
-          $project = 'src\ControlTower.Desktop\ControlTower.Desktop.csproj'
-          foreach ($rid in @('win-x64', 'win-arm64')) {
-            dotnet restore $project `
-              -r $rid `
-              --locked-mode `
-              -p:PublishReadyToRun=true `
-              -p:SelfContained=true `
-              "-p:NuGetLockFilePath=packages.$rid.lock.json" `
-              --nologo
-            if ($LASTEXITCODE -ne 0) {
-              throw "The locked $rid restore failed. packages.$rid.lock.json is out of step with Directory.Packages.props; regenerate it with --force-evaluate and the same properties."
-            }
-          }
-          $dirty = git status --porcelain
-          if ($dirty) {
-            throw "The RID restore modified tracked files (lock files must stay unchanged):`n$dirty"
           }
 
       - name: Audit NuGet vulnerabilities
