@@ -59,6 +59,16 @@ public class AppLoggerRedactionTests
     }
 
     [Fact]
+    public void Redact_RemovesUrlUserInfoWithoutChangingThePath()
+    {
+        var input = "origin https:/" + "/user:sample@example.org/a.git or https:/" + "/sample@example.org/b.git";
+        var output = AppLogger.Redact(input);
+        Assert.DoesNotContain("sample", output);
+        Assert.Contains("example.org/a.git", output);
+        Assert.Contains("example.org/b.git", output);
+    }
+
+    [Fact]
     public void Redact_PlainShortText_Untouched()
     {
         var input = "Loaded project demo";

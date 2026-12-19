@@ -96,8 +96,8 @@ namespace ControlTower.Core.Composition
                 overview.SyncCompact = FormatSyncCompact(snapshot);
                 overview.AheadBy = snapshot.AheadBy;
                 overview.BehindBy = snapshot.BehindBy;
-                overview.ActivitySummary = FormatActivity(snapshot.LastCommitUtc, nowUtc);
-                overview.RiskSummary = FormatRepoState(snapshot, nowUtc);
+                (overview.Activity, overview.ActivitySummary) = FormatActivity(snapshot.LastCommitUtc, nowUtc);
+                (overview.Risk, overview.RiskSummary) = FormatRepoState(snapshot, nowUtc);
                 overview.OriginUrl = ValueOr(snapshot.OriginUrl, "No remote configured");
             }
             else if (snapshot != null)
@@ -106,6 +106,8 @@ namespace ControlTower.Core.Composition
                 overview.WorkingTreeStatus = "Unavailable";
                 overview.SyncStatus = string.IsNullOrWhiteSpace(snapshot.StatusMessage) ? "Repo unavailable" : snapshot.StatusMessage;
                 overview.SyncCompact = "—";
+                overview.Activity = ProjectActivity.NoSignal;
+                overview.Risk = ProjectRisk.Unavailable;
                 overview.ActivitySummary = "No recent repo signal";
                 overview.RiskSummary = "Repo unavailable";
                 overview.OriginUrl = "Unavailable";
@@ -116,6 +118,8 @@ namespace ControlTower.Core.Composition
                 overview.WorkingTreeStatus = "Unknown";
                 overview.SyncStatus = "No repo scan yet";
                 overview.SyncCompact = "—";
+                overview.Activity = ProjectActivity.NoSignal;
+                overview.Risk = ProjectRisk.NeedsRefresh;
                 overview.ActivitySummary = "No recent repo signal";
                 overview.RiskSummary = "Needs refresh";
                 overview.OriginUrl = "Unknown";
@@ -363,16 +367,11 @@ namespace ControlTower.Core.Composition
             return string.Join("  ", parts);
         }
 
-        private static string FormatRepoState(RepoSnapshot snapshot, DateTime nowUtc)
+        private static (ProjectRisk, string) FormatRepoState(RepoSnapshot snapshot, DateTime nowUtc)
         {
-            if (!snapshot.IsAvailable)
-            {
-                return "Repo unavailable";
-            }
-
             if (snapshot.IsDirty)
             {
-                return "Needs attention";
+                return (ProjectRisk.Dirty, "Needs attention");
             }
 
             if (snapshot.LastCommitUtc.HasValue)
@@ -380,39 +379,39 @@ namespace ControlTower.Core.Composition
                 var age = nowUtc - snapshot.LastCommitUtc.Value;
                 if (age.TotalDays >= 14)
                 {
-                    return "Stale";
+                    return (ProjectRisk.Stale, "Stale");
                 }
             }
 
             if (!snapshot.HasUpstream)
             {
-                return string.IsNullOrWhiteSpace(snapshot.OriginUrl)
+                return (ProjectRisk.Unpublished, string.IsNullOrWhiteSpace(snapshot.OriginUrl)
                     ? "Local only"
-                    : "Branch not published";
+                    : "Branch not published");
             }
 
-            return "Healthy";
+            return (ProjectRisk.Healthy, "Healthy");
         }
 
-        private static string FormatActivity(DateTime? lastCommitUtc, DateTime nowUtc)
+        private static (ProjectActivity, string) FormatActivity(DateTime? lastCommitUtc, DateTime nowUtc)
         {
             if (!lastCommitUtc.HasValue)
             {
-                return "No commit data";
+                return (ProjectActivity.NoSignal, "No commit data");
             }
 
             var age = nowUtc - lastCommitUtc.Value;
             if (age.TotalDays < 1)
             {
-                return "Updated today";
+                return (ProjectActivity.Today, "Updated today");
             }
 
             if (age.TotalDays < 7)
             {
-                return "Updated " + Math.Max(1, (int)age.TotalDays) + " days ago";
+                return (ProjectActivity.Recent, "Updated " + Math.Max(1, (int)age.TotalDays) + " days ago");
             }
 
-            return "Stale: " + Math.Max(1, (int)age.TotalDays) + " days since last commit";
+            return (ProjectActivity.Stale, "Stale: " + Math.Max(1, (int)age.TotalDays) + " days since last commit");
         }
 
         private static string BuildRepoStateLine(IList<ValidationIssue> issues, RepoSnapshot snapshot)
@@ -425,6 +424,11 @@ namespace ControlTower.Core.Composition
             if (snapshot != null && !snapshot.IsAvailable && !string.IsNullOrWhiteSpace(snapshot.StatusMessage))
             {
                 return snapshot.StatusMessage;
+            }
+
+            if (snapshot?.OriginHasCredentials == true)
+            {
+                return "Git origin contains credentials. Remove them from the remote URL.";
             }
 
             if (snapshot != null && snapshot.IsDirty)

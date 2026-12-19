@@ -14,6 +14,101 @@ namespace ControlTower.Tests;
 /// </summary>
 public class GitRepoScannerSshTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProcessScan_UsesOnlySuccessfulProbeOutput(bool remote)
+    {
+        var settings = new ToolSettings { GitCommand = "local-git", SshCommand = "remote-ssh" };
+        var responses = new Queue<GitRepoScanner.Probe>([
+            new(true, "main\n", ""),
+            new(true, "?? notes.txt", ""),
+            new(true, "2\t5\n", ""),
+            new(true, "2026-02-03 08:00:00 +1000", ""),
+            new(false, "ignored", "command failed")
+        ]);
+        var scanner = new GitRepoScanner(settings, (command, args) =>
+        {
+            Assert.Equal(remote ? settings.SshCommand : settings.GitCommand, command);
+            if (remote) Assert.Contains("git -C '/src/my project'", args);
+            return responses.Dequeue();
+        });
+
+        var snapshot = scanner.Scan(remote ? "host.invalid:/src/my project" : Path.GetTempPath());
+        Assert.True(snapshot.IsAvailable);
+        Assert.Equal("main", snapshot.Branch);
+        Assert.True(snapshot.IsDirty);
+        Assert.True(snapshot.HasUpstream);
+        Assert.Equal(2, snapshot.AheadBy);
+        Assert.Equal(5, snapshot.BehindBy);
+        Assert.Equal(new DateTime(2026, 2, 2, 22, 0, 0, DateTimeKind.Utc), snapshot.LastCommitUtc);
+        Assert.Empty(snapshot.OriginUrl);
+        Assert.Empty(responses);
+    }
+
+    [Theory]
+    [InlineData("fatal: ambiguous argument 'HEAD'", "Empty repository")]
+    [InlineData("Command timed out", "Git repo not available")]
+    public void ProcessScan_FailedHeadDoesNotTreatStdoutOrErrorAsBranch(string error, string message)
+    {
+        var calls = 0;
+        var scanner = new GitRepoScanner(new ToolSettings(), (_, _) =>
+        {
+            calls++;
+            return new(false, "HEAD", error);
+        });
+        var result = scanner.Scan(Path.GetTempPath());
+        Assert.False(result.IsAvailable);
+        Assert.Empty(result.Branch);
+        Assert.Contains(message, result.StatusMessage);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void LocalScan_RealEmptyRepoReportsUnbornHeadInsteadOfLiteralHead()
+    {
+        var root = Directory.CreateTempSubdirectory("ct git ");
+        try
+        {
+            var init = new System.Diagnostics.ProcessStartInfo("git")
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                ArgumentList = { "init", "--quiet", root.FullName }
+            };
+            using var git = System.Diagnostics.Process.Start(init)!;
+            Assert.True(git.WaitForExit(10000));
+            Assert.Equal(0, git.ExitCode);
+            var result = new GitRepoScanner().Scan(root.FullName);
+            Assert.False(result.IsAvailable);
+            Assert.Contains("Empty repository", result.StatusMessage);
+            Assert.Empty(result.Branch);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void LocalScan_MissingExecutableCannotProduceAvailableSnapshot()
+    {
+        var scanner = new GitRepoScanner(new ToolSettings { GitCommand = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()) });
+        Assert.False(scanner.Scan(Path.GetTempPath()).IsAvailable);
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("1 unknown")]
+    [InlineData("1 -2")]
+    [InlineData("1 2 3")]
+    public void ScanSsh_IncompleteUpstreamNeverLooksSynchronized(string counts)
+    {
+        var fake = HealthySshService(upstreamResult: SshResult.Ok(counts));
+        var scanner = BuildScanner(fake, PosixStore("/src", host: "host.invalid"));
+        var result = scanner.Scan("host.invalid:/src/demo");
+        Assert.True(result.IsAvailable);
+        Assert.False(result.HasUpstream);
+        Assert.Equal(0, result.AheadBy);
+        Assert.NotEmpty(result.OriginUrl);
+    }
+
     // ── POSIX remote ──────────────────────────────────────────────────────
 
     [Fact]
@@ -173,6 +268,33 @@ public class GitRepoScannerSshTests
     }
 
     [Fact]
+    public void ScanSsh_RemovesCredentialsBeforeReturningOrigin()
+    {
+        var fake = HealthySshService(originResult: SshResult.Ok("https:/" + "/user:sample@example.org/org/repo.git"));
+        var store = PosixStore("/srv/repos");
+        var scanner = BuildScanner(fake, store);
+
+        var snapshot = scanner.Scan($"{store.User}@{store.Host}:/srv/repos/tracked-project");
+
+        Assert.Equal("https://example.org/org/repo.git", snapshot.OriginUrl);
+        Assert.True(snapshot.OriginHasCredentials);
+    }
+
+    [Fact]
+    public void ScanSsh_FailedStatusAfterValidHeadCannotReportCleanWorkingTree()
+    {
+        var fake = new CapturingSshService(SshResult.Ok("main"), SshResult.Fail("command timed out"));
+        var scanner = BuildScanner(fake, PosixStore("/src", host: "host.invalid"));
+
+        var snapshot = scanner.Scan("host.invalid:/src/demo");
+
+        Assert.False(snapshot.IsAvailable);
+        Assert.Contains("working tree status unavailable", snapshot.StatusMessage);
+        Assert.Equal(2, fake.Commands.Count);
+        Assert.Contains("status --porcelain", fake.Commands[1]);
+    }
+
+    [Fact]
     public void ScanSsh_RequiredBranchProbeFailure_ReturnsUnavailable()
     {
         var fake = new CapturingSshService(
@@ -192,10 +314,6 @@ public class GitRepoScannerSshTests
     [Fact]
     public void ScanSsh_NoMatchingStore_ReturnsUnavailable()
     {
-        // When no configured store matches the SSH host, the scanner
-        // falls back to ScanSshViaProcess (key-based auth). Since we
-        // have no real ssh.exe here, the result is unavailable — but
-        // the store-not-found message should be surfaced.
         var fake = HealthySshService();
         // Store for a different host
         var store = PosixStore("/srv/repos", host: "other-host");
@@ -203,9 +321,9 @@ public class GitRepoScannerSshTests
 
         var snapshot = scanner.Scan("devuser@192.168.64.10:/srv/repos/proj");
 
-        // No store matched → ScanSshViaProcess path → likely fails without real ssh.exe,
-        // or returns unavailable. Either way, fake.LastCommand is not from ViaService.
-        Assert.NotNull(snapshot.StatusMessage);
+        Assert.False(snapshot.IsAvailable);
+        Assert.Contains("No SSH store configured", snapshot.StatusMessage);
+        Assert.Empty(fake.Commands);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────

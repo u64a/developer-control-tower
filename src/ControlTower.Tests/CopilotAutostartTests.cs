@@ -190,7 +190,7 @@ public class CopilotAutostartTests : IDisposable
     [Fact]
     public void Yaml_DropsNamesThatAreNotAllowlisted()
     {
-        var dir = Path.Combine(_root, "handedited");
+        var dir = Path.Combine(_root, "portfolio-projects", "p1");
         Directory.CreateDirectory(Path.Combine(dir, ".controltower"));
         File.WriteAllText(Path.Combine(dir, ".controltower", "project.yml"), string.Join("\n", new[]
         {
@@ -205,7 +205,7 @@ public class CopilotAutostartTests : IDisposable
             "    yolo: true"
         }));
 
-        var result = new ProjectYamlProvider().LoadProject(dir);
+        var result = new ProjectYamlProvider(_root).LoadProject(dir);
         var autostart = result.Project.Launch.CopilotAutostart;
 
         Assert.Equal(string.Empty, autostart.SessionName);
@@ -217,7 +217,7 @@ public class CopilotAutostartTests : IDisposable
     [Fact]
     public void Yaml_UnknownSessionModeFallsBackToResume()
     {
-        var dir = Path.Combine(_root, "badmode");
+        var dir = Path.Combine(_root, "portfolio-projects", "p1");
         Directory.CreateDirectory(Path.Combine(dir, ".controltower"));
         File.WriteAllText(Path.Combine(dir, ".controltower", "project.yml"), string.Join("\n", new[]
         {
@@ -229,7 +229,8 @@ public class CopilotAutostartTests : IDisposable
             "    session_mode: nonsense"
         }));
 
-        var autostart = new ProjectYamlProvider().LoadProject(dir).Project.Launch.CopilotAutostart;
+        var autostart = new ProjectYamlProvider(_root).LoadProject(dir).Project.Launch.CopilotAutostart;
+        Assert.True(autostart.Enabled);
         Assert.Equal(CopilotSessionMode.Resume, autostart.SessionMode);
     }
 
@@ -759,7 +760,7 @@ public class CopilotAutostartTests : IDisposable
     [Fact]
     public void Yaml_UnknownUpdateChannelFallsBackToStable()
     {
-        var dir = Path.Combine(_root, "badchannel");
+        var dir = Path.Combine(_root, "portfolio-projects", "p1");
         Directory.CreateDirectory(Path.Combine(dir, ".controltower"));
         File.WriteAllText(Path.Combine(dir, ".controltower", "project.yml"), string.Join("\n", new[]
         {
@@ -772,7 +773,7 @@ public class CopilotAutostartTests : IDisposable
             "    update_channel: \"nightly; calc.exe\""
         }));
 
-        var autostart = new ProjectYamlProvider().LoadProject(dir).Project.Launch.CopilotAutostart;
+        var autostart = new ProjectYamlProvider(_root).LoadProject(dir).Project.Launch.CopilotAutostart;
 
         Assert.True(autostart.CheckForUpdates);
         Assert.Equal(CopilotUpdateChannel.Stable, autostart.UpdateChannel);
@@ -811,11 +812,14 @@ public class CopilotAutostartTests : IDisposable
         Assert.Contains(result.Issues, i => i.Code == "project/launch-environment/untrusted");
     }
 
-    [Fact]
-    public void Registration_DoesNotInheritAutostartFromMetadataInsideTheRepository()
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData(null)]
+    public void Registration_DoesNotInheritLaunchSettingsFromProjectFolders(string? gitRoot)
     {
         var (svc, yamlPath, localPath) = NewRegistration();
-        Directory.CreateDirectory(Path.Combine(localPath, ".git"));
+        if (gitRoot != null) Directory.CreateDirectory(Path.Combine(localPath, gitRoot, ".git"));
         Directory.CreateDirectory(Path.Combine(localPath, ".controltower"));
         File.WriteAllText(Path.Combine(localPath, ".controltower", "project.yml"), string.Join("\n", new[]
         {
@@ -823,6 +827,8 @@ public class CopilotAutostartTests : IDisposable
             "display_name: Project One",
             "launch:",
             "  environment: copilot-cli",
+            "  vscode_maintenance:",
+            "    update_vscode: true",
             "  copilot_autostart:",
             "    enabled: true",
             "    yolo: true",
@@ -836,7 +842,19 @@ public class CopilotAutostartTests : IDisposable
         var written = File.ReadAllText(yamlPath);
         Assert.DoesNotContain("copilot_autostart", written);
         Assert.DoesNotContain("environment:", written);
+        Assert.DoesNotContain("vscode_maintenance", written);
         Assert.True(Load(yamlPath).Launch.CopilotAutostart.IsDefault);
+    }
+
+    [Fact]
+    public void Yaml_LookalikeCentralFolderOutsideConfigRoot_IsNotTrusted()
+    {
+        var other = WriteChannelProject(Path.Combine("other", "portfolio-projects", "p1"), "prerelease");
+
+        var result = new ProjectYamlProvider(_root).LoadProject(_root, other);
+
+        Assert.True(result.Project.Launch.CopilotAutostart.IsDefault);
+        Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
     }
 
     [Fact]
@@ -844,23 +862,25 @@ public class CopilotAutostartTests : IDisposable
     {
         var workingRoot = Path.Combine(_root, "central-working");
         Directory.CreateDirectory(Path.Combine(workingRoot, ".git"));
-        var metadataRoot = WriteChannelProject("central-metadata", "prerelease");
+        var metadataRoot = WriteChannelProject(Path.Combine("portfolio-projects", "p1"), "prerelease");
 
-        var result = new ProjectYamlProvider().LoadProject(workingRoot, metadataRoot);
+        var result = new ProjectYamlProvider(_root).LoadProject(workingRoot, metadataRoot);
 
         Assert.Equal(CopilotUpdateChannel.Prerelease, result.Project.Launch.CopilotAutostart.UpdateChannel);
         Assert.DoesNotContain(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
     }
 
-    [Fact]
-    public void Yaml_LegacyInRepoFallbackIgnoresAutostart()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Yaml_LegacyInRepoFallbackIgnoresAutostart(bool git)
     {
         var workingRoot = WriteChannelProject("legacy-working", "prerelease");
-        Directory.CreateDirectory(Path.Combine(workingRoot, ".git"));
-        var emptyStub = Path.Combine(_root, "legacy-stub");
+        if (git) Directory.CreateDirectory(Path.Combine(workingRoot, ".git"));
+        var emptyStub = Path.Combine(_root, "portfolio-projects", "p1");
         Directory.CreateDirectory(emptyStub);
 
-        var result = new ProjectYamlProvider().LoadProject(workingRoot, emptyStub);
+        var result = new ProjectYamlProvider(_root).LoadProject(workingRoot, emptyStub);
 
         Assert.True(result.Project.Launch.CopilotAutostart.IsDefault);
         Assert.Contains(result.Issues, i => i.Code == "project/copilot-autostart/untrusted");
@@ -1195,10 +1215,10 @@ public class CopilotAutostartTests : IDisposable
         return (svc, yamlPath, localPath);
     }
 
-    private static ProjectDefinition Load(string yamlPath)
+    private ProjectDefinition Load(string yamlPath)
     {
         var dir = Path.GetDirectoryName(Path.GetDirectoryName(yamlPath))!;
-        return new ProjectYamlProvider().LoadProject(dir).Project;
+        return new ProjectYamlProvider(_root).LoadProject(dir).Project;
     }
 
     private static ProjectRegistrationRequest Request(string localPath) => new()

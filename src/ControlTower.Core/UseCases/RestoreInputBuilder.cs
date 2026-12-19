@@ -54,35 +54,11 @@ namespace ControlTower.Core.UseCases
             {
                 if (projectRef == null || string.IsNullOrWhiteSpace(projectRef.Id)) continue;
 
-                var metadataRoot = _metadataLocator?.ResolveMetadataRoot(projectRef.Id);
-
-                string expectedPath;
-                if (!string.IsNullOrWhiteSpace(projectRef.StoreId))
-                {
-                    var store = _storeProvider.GetStore(projectRef.StoreId);
-                    if (store == null || store.IsSsh) continue;
-                    expectedPath = _storeProvider.ResolveProjectPath(
-                        projectRef.StoreId, projectRef.Id, projectRef.Folder) ?? string.Empty;
-                }
-                else
-                {
-                    expectedPath = projectRef.Path ?? string.Empty;
-                }
-
+                var expectedPath = ResolveLocalPath(projectRef);
                 if (!IsFullyQualifiedLocalPath(expectedPath)) continue;
 
-                ProjectDefinition? project = null;
-                try
-                {
-                    project = _projectProvider
-                        .LoadProject(expectedPath, string.IsNullOrWhiteSpace(metadataRoot) ? expectedPath : metadataRoot)
-                        ?.Project;
-                }
-                catch
-                {
-                    // Unreadable metadata must not hide the project; it just
-                    // contributes no URL.
-                }
+                var metadataRoot = _metadataLocator?.ResolveMetadataRoot(projectRef.Id);
+                var project = LoadMetadata(expectedPath, metadataRoot);
 
                 // A portfolio entry that points at the metadata stub itself
                 // has no local clone (SSH-only projects are registered this
@@ -97,34 +73,56 @@ namespace ControlTower.Core.UseCases
                     expectedPath = declaredLocal;
                 }
 
-                RepoSnapshot? snapshot = null;
-                try { snapshot = _snapshotStore?.Load(projectRef.Id); }
-                catch { /* cache is opportunistic */ }
-
-                var cached = (projectRef.RemoteUrl ?? string.Empty).Trim();
-                var (remoteUrl, source) = PickRemoteUrl(
-                    (cached, RestoreUrlSource.PortfolioCache),
-                    (project?.Locations?.RemoteUrl, RestoreUrlSource.ProjectMetadata),
-                    (snapshot?.OriginUrl, RestoreUrlSource.LastScan),
-                    (project?.Launch?.GitHub, RestoreUrlSource.LaunchLink),
-                    (project?.Launch?.Ado, RestoreUrlSource.LaunchLink));
-
-                var displayName = project != null && !string.IsNullOrWhiteSpace(project.DisplayName)
-                    ? project.DisplayName
-                    : projectRef.Id;
-
-                inputs.Add(new ProjectRestoreInput(
-                    ProjectId: projectRef.Id,
-                    ProjectName: displayName,
-                    Slug: string.IsNullOrWhiteSpace(projectRef.Folder) ? projectRef.Id : projectRef.Folder,
-                    ExpectedPath: expectedPath,
-                    RemoteUrl: remoteUrl,
-                    IsLocalStore: true,
-                    RemoteUrlSource: source,
-                    CachedRemoteUrl: cached));
+                inputs.Add(CreateInput(projectRef, project, expectedPath));
             }
 
             return inputs;
+        }
+
+        private string ResolveLocalPath(ProjectRef project)
+        {
+            if (!project.UsesStore) return project.Path ?? string.Empty;
+            if (_storeProvider.GetStore(project.StoreId) is not { IsSsh: false }) return string.Empty;
+            return _storeProvider.ResolveProjectPath(project.StoreId, project.Id, project.Folder) ?? string.Empty;
+        }
+
+        private ProjectDefinition? LoadMetadata(string expectedPath, string? metadataRoot)
+        {
+            try
+            {
+                var root = string.IsNullOrWhiteSpace(metadataRoot) ? expectedPath : metadataRoot;
+                return _projectProvider.LoadProject(expectedPath, root)?.Project;
+            }
+            catch
+            {
+                // Unreadable metadata must not hide a project with a known working path.
+                return null;
+            }
+        }
+
+        private ProjectRestoreInput CreateInput(ProjectRef projectRef, ProjectDefinition? project, string expectedPath)
+        {
+            RepoSnapshot? snapshot = null;
+            try { snapshot = _snapshotStore?.Load(projectRef.Id); }
+            catch { /* cache is opportunistic */ }
+
+            var cached = (projectRef.RemoteUrl ?? string.Empty).Trim();
+            var (remoteUrl, source) = PickRemoteUrl(
+                (cached, RestoreUrlSource.PortfolioCache),
+                (project?.Locations?.RemoteUrl, RestoreUrlSource.ProjectMetadata),
+                (snapshot?.OriginHasCredentials == true ? null : snapshot?.OriginUrl, RestoreUrlSource.LastScan),
+                (project?.Launch?.GitHub, RestoreUrlSource.LaunchLink),
+                (project?.Launch?.Ado, RestoreUrlSource.LaunchLink));
+
+            return new ProjectRestoreInput(
+                ProjectId: projectRef.Id,
+                ProjectName: string.IsNullOrWhiteSpace(project?.DisplayName) ? projectRef.Id : project.DisplayName,
+                Slug: string.IsNullOrWhiteSpace(projectRef.Folder) ? projectRef.Id : projectRef.Folder,
+                ExpectedPath: expectedPath,
+                RemoteUrl: remoteUrl,
+                IsLocalStore: true,
+                RemoteUrlSource: source,
+                CachedRemoteUrl: cached);
         }
 
         /// <summary>

@@ -88,6 +88,10 @@ jobs:
       - name: Test
         run: dotnet test DeveloperControlTower.sln -c Release --no-build --nologo
 
+      - name: Check change-risk budgets
+        shell: pwsh
+        run: .\Measure-ChangeRisk.ps1 -Check
+
       # Guards the source-install path, which the release job never exercises:
       # it publishes with an explicit RID, so a RID-less regression (such as
       # ReadyToRun failing to infer one) is invisible there while breaking

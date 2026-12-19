@@ -66,12 +66,15 @@ lifecycle_state: active
 locations:
   local_path: C:\Repos\SplitProject
 ";
-        var metadataRoot = CreateTempProjectDir(yaml);
+        var configRoot = Path.Combine(Path.GetTempPath(), "ct-config-" + Guid.NewGuid().ToString("N"));
+        var metadataRoot = Path.Combine(configRoot, "portfolio-projects", "split-project");
+        Directory.CreateDirectory(Path.Combine(metadataRoot, ".controltower"));
+        File.WriteAllText(Path.Combine(metadataRoot, ".controltower", "project.yml"), yaml);
         var workingRoot = Path.Combine(Path.GetTempPath(), "ct-working-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workingRoot); // deliberately has NO .controltower
         try
         {
-            var provider = new ProjectYamlProvider();
+            var provider = new ProjectYamlProvider(configRoot);
             var result = provider.LoadProject(workingRoot, metadataRoot);
 
             // Identity/metadata came from the stub, not the (empty) working tree.
@@ -84,7 +87,7 @@ locations:
         }
         finally
         {
-            Directory.Delete(metadataRoot, true);
+            Directory.Delete(configRoot, true);
             Directory.Delete(workingRoot, true);
         }
     }

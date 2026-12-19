@@ -171,6 +171,56 @@ public class RelocateFileTransferTests : IDisposable
     }
 
     [Fact]
+    public void Download_InterruptedBeforePublishPreservesOriginalAndCanRetry()
+    {
+        var path = Path.Combine(_root, "existing.txt");
+        File.WriteAllText(path, "original");
+        Assert.Throws<IOException>(() => RelocateFileTransfer.WriteDownload(path, stream =>
+        {
+            stream.WriteByte(1);
+            throw new IOException("disconnected");
+        }, default));
+        Assert.Equal("original", File.ReadAllText(path));
+
+        using var cancellation = new CancellationTokenSource();
+        Assert.Throws<OperationCanceledException>(() => RelocateFileTransfer.WriteDownload(path, stream =>
+        {
+            stream.WriteByte(2);
+            cancellation.Cancel();
+        }, cancellation.Token));
+        Assert.Equal("original", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(_root));
+        RelocateFileTransfer.WriteDownload(path, stream => stream.WriteByte(3), default);
+        Assert.Equal(new byte[] { 3 }, File.ReadAllBytes(path));
+        Assert.Single(Directory.GetFiles(_root));
+    }
+
+    [Fact]
+    public async Task CopyFiles_LaterFailureKeepsCompletedCountsAndSkipsOversizedAndRootedEntries()
+    {
+        var src = Directory.CreateDirectory(Path.Combine(_root, "src")).FullName;
+        var dst = Directory.CreateDirectory(Path.Combine(_root, "dst")).FullName;
+        Directory.CreateDirectory(Path.Combine(src, "nested"));
+        File.WriteAllText(Path.Combine(src, "nested", "file"), "ok");
+        File.WriteAllText(Path.Combine(src, "large"), "large");
+        File.WriteAllText(Path.Combine(src, "first"), "ok");
+        File.WriteAllText(Path.Combine(src, "rooted"), "x");
+        File.WriteAllText(Path.Combine(dst, "nested"), "existing");
+        var result = await new RelocateFileTransfer().CopyFilesAsync(
+            new() { LocalPath = src }, new() { LocalPath = dst },
+            ["missing", "/rooted", "first", "large", "nested/file"], 2, default);
+        Assert.False(result.Success);
+        Assert.NotEmpty(result.ErrorMessage);
+        Assert.Equal(1, result.FilesCopied);
+        Assert.Equal(2, result.BytesCopied);
+        Assert.Equal(1, result.FilesSkipped);
+        Assert.Single(result.Warnings);
+        Assert.Equal("ok", File.ReadAllText(Path.Combine(dst, "first")));
+        Assert.Equal("existing", File.ReadAllText(Path.Combine(dst, "nested")));
+        Assert.False(File.Exists(Path.Combine(dst, "rooted")));
+    }
+
+    [Fact]
     public async Task CopyFiles_OverwritesExistingDestination()
     {
         var src = Path.Combine(_root, "src");

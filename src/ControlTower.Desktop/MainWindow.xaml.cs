@@ -83,7 +83,7 @@ namespace ControlTower.Desktop
             _launcher.Show();
         }
 
-        private void ApplySession(DesktopSession session)
+        internal void ApplySession(DesktopSession session)
         {
             try { _viewModel?.CancelBackgroundWork(); } catch { }
 
@@ -430,7 +430,7 @@ namespace ControlTower.Desktop
             dialog.Owner = this;
 
             var result = dialog.ShowDialog();
-            var sessionRebuilt = false;
+            var saved = result == true && dialog.Saved;
             if (result == true && dialog.UninstallLaunched)
             {
                 AppLogger.Info(
@@ -440,7 +440,7 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            if (result == true && dialog.Saved)
+            if (saved)
             {
                 var writer = new SettingsWriter();
                 writer.Write(
@@ -458,33 +458,40 @@ namespace ControlTower.Desktop
                     Application.Current.Shutdown();
                     return;
                 }
+            }
 
-                ApplySession(_root.BuildSession());
-                HookUpdateChip();
-                sessionRebuilt = true;
-                if (_updateOptions.AutoCheckOnLaunch)
+            await RefreshAfterSettingsAsync(saved, dialog.ProfileStateMutated, dialog.PortfolioMutated);
+        }
+
+        internal async Task RefreshAfterSettingsAsync(bool saved, bool profileChanged, bool portfolioChanged)
+        {
+            if (!saved && !profileChanged && !portfolioChanged) return;
+
+            if (saved || profileChanged)
+            {
+                IsEnabled = false;
+                try
                 {
-                    _ = _viewModel.RunBackgroundUpdateCheckAsync(_ctsExit.Token);
+                    var session = await Task.Run(() => _root.BuildSession());
+                    if (_ctsExit.IsCancellationRequested) return;
+                    ApplySession(session);
                 }
-            }
-
-            if (dialog.ProfileStateMutated && !sessionRebuilt)
-            {
-                ApplySession(_root.BuildSession());
+                catch (Exception ex)
+                {
+                    _viewModel.StatusMessage = "Could not reload settings: " + ex.Message;
+                    return;
+                }
+                finally
+                {
+                    IsEnabled = true;
+                }
                 HookUpdateChip();
-                sessionRebuilt = true;
+                if (saved && _updateOptions.AutoCheckOnLaunch)
+                    _ = _viewModel.RunBackgroundUpdateCheckAsync(_ctsExit.Token);
             }
 
-            // Refresh the main project list whenever Settings altered the
-            // portfolio — either via Save (store/library changes) or via the
-            // Restore / Scan sub-dialogs registering new projects.
-            if ((result == true && dialog.Saved) ||
-                dialog.PortfolioMutated ||
-                dialog.ProfileStateMutated)
-            {
-                await _viewModel.LoadAsync();
-                SurfaceSettingsIssues();
-            }
+            await _viewModel.LoadAsync();
+            SurfaceSettingsIssues();
         }
 
         private async void AddProjectClick(object sender, RoutedEventArgs e)
@@ -505,78 +512,73 @@ namespace ControlTower.Desktop
             var result = dialog.ShowDialog();
             if (result == true && dialog.Created)
             {
-                var activeProfile = _session.ProfileState.ActiveProfile;
-                bool membershipSaved;
+                await IncludeAddedProjectAsync(dialog.CreationRequest.ProjectId);
+            }
+        }
+
+        private async Task IncludeAddedProjectAsync(string projectId)
+        {
+            var membership = _session.ProfileManager.IncludeRegisteredProject(
+                _session.ProfileState.ActiveProfile, projectId);
+            if (membership.MembershipError != null)
+            {
+                var fallbackError = string.Empty;
+                if (membership.FallbackError != null)
+                {
+                    fallbackError = Environment.NewLine + Environment.NewLine +
+                        "The machine-local fallback selection could not be saved: " +
+                        membership.FallbackError;
+                }
+
+                var showingAllProjects = false;
                 try
                 {
-                    membershipSaved = _session.ProfileManager.AppendProjectToActive(
-                        activeProfile,
-                        dialog.CreationRequest.ProjectId);
+                    await RebuildSessionAsync(forceAllProjects: true);
+                    showingAllProjects = true;
                 }
-                catch (Exception ex)
+                catch (Exception reloadException)
                 {
-                    var fallbackError = string.Empty;
-                    try
-                    {
-                        _session.ProfileManager.SelectSyntheticFallback();
-                    }
-                    catch (Exception fallbackException)
-                    {
-                        fallbackError = Environment.NewLine + Environment.NewLine +
-                            "The machine-local fallback selection could not be saved: " +
-                            fallbackException.Message;
-                    }
-
-                    var showingAllProjects = false;
-                    try
-                    {
-                        await RebuildSessionAsync(forceAllProjects: true);
-                        showingAllProjects = true;
-                    }
-                    catch (Exception reloadException)
-                    {
-                        fallbackError += Environment.NewLine + Environment.NewLine +
-                            "The portfolio could not be reloaded: " +
-                            reloadException.Message;
-                    }
-
-                    MessageBox.Show(
-                        this,
-                        "The project was registered, but its active-profile membership " +
-                        "could not be saved. " +
-                        (showingAllProjects
-                            ? "The current session has switched to All projects so the new project remains visible."
-                            : "The fallback reload also failed; the project remains in the canonical portfolio and is available in Manage profiles.") +
-                        Environment.NewLine + Environment.NewLine +
-                        ex.Message +
-                        fallbackError,
-                        "Project Added - Profile Update Failed",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
-                    return;
+                    fallbackError += Environment.NewLine + Environment.NewLine +
+                        "The portfolio could not be reloaded: " +
+                        reloadException.Message;
                 }
 
-                try
+                MessageBox.Show(
+                    this,
+                    "The project was registered, but its active-profile membership " +
+                    "could not be saved. " +
+                    (showingAllProjects
+                        ? "The current session has switched to All projects so the new project remains visible."
+                        : "The fallback reload also failed; the project remains in the canonical portfolio and is available in Manage profiles.") +
+                    Environment.NewLine + Environment.NewLine +
+                    membership.MembershipError +
+                    fallbackError,
+                    "Project Added - Profile Update Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                if (membership.Changed)
                 {
-                    if (membershipSaved)
-                    {
-                        await RebuildSessionAsync();
-                    }
-                    else
-                    {
-                        await _viewModel.LoadAsync();
-                    }
+                    await RebuildSessionAsync();
                 }
-                catch (Exception ex)
+                else
                 {
-                    MessageBox.Show(
-                        this,
-                        "The project and its profile membership were saved, but the portfolio " +
-                        "could not be reloaded: " + ex.Message,
-                        "Project Added",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Error);
+                    await _viewModel.LoadAsync();
                 }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    this,
+                    "The project and its profile membership were saved, but the portfolio " +
+                    "could not be reloaded: " + ex.Message,
+                    "Project Added",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
             }
         }
 
@@ -592,29 +594,8 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var editRequest = new ProjectCreationRequest
-            {
-                ProjectId = selected.Id,
-                DisplayName = selected.DisplayName,
-                Summary = selected.Summary,
-                LifecycleState = string.IsNullOrWhiteSpace(selected.LifecycleState) ? "active" : selected.LifecycleState,
-                StoreId = selected.StoreId ?? string.Empty,
-                Folder = selected.Folder ?? string.Empty,
-                GitHubUrl = selected.GitHubUrl ?? string.Empty,
-                AdoUrl = selected.AdoUrl ?? string.Empty,
-                Group = string.Equals(selected.Group, "Ungrouped", StringComparison.OrdinalIgnoreCase) ? string.Empty : (selected.Group ?? string.Empty)
-            };
-
-            var dialog = new AddProjectWindow(_creationService, _currentStores, editRequest, _viewModel.KnownGroups,
-                // Pass the SSH target so AddProjectWindow can warn when the SSH location was
-                // not matched to any configured store (service layer returned empty StoreId).
-                // Only set when StoreId is empty and SshTarget is a real value — "Not configured"
-                // is the sentinel for local/non-SSH projects and must not trigger the guard.
-                sshTargetHint: string.IsNullOrWhiteSpace(editRequest.StoreId)
-                    && !string.IsNullOrWhiteSpace(selected.SshTarget)
-                    && !string.Equals(selected.SshTarget, "Not configured", StringComparison.OrdinalIgnoreCase)
-                    ? selected.SshTarget
-                    : null);
+            var (editRequest, sshHint) = ProjectEditorViewModel.ForEdit(selected);
+            var dialog = new AddProjectWindow(_creationService, _currentStores, editRequest, _viewModel.KnownGroups, sshHint);
             dialog.Owner = this;
 
             var result = dialog.ShowDialog();
@@ -792,17 +773,21 @@ namespace ControlTower.Desktop
         // Builds the per-row right-click menu fresh each open so the group
         // list reflects current folders; supports moving to an existing group,
         // creating a new one, or clearing to Ungrouped.
-        private void RowMenuOpened(object sender, RoutedEventArgs e)
+        internal void RowMenuOpened(object sender, RoutedEventArgs e)
         {
-            if (_viewModel == null || sender is not System.Windows.Controls.ContextMenu menu) return;
-
-            var row = (menu.PlacementTarget as System.Windows.FrameworkElement)?.DataContext as ViewModels.ProjectRow;
-            var project = row?.Project;
-            if (project == null) return;
-
+            if (sender is not ContextMenu menu) return;
             menu.Items.Clear();
-            AddLaunchEnvironmentMenus(menu, project);
+            if (_viewModel == null || menu.PlacementTarget is not FrameworkElement { DataContext: ProjectRow row } ||
+                row.Project == null) return;
 
+            var project = row.Project;
+            AddLaunchEnvironmentMenus(menu, project);
+            AddGroupMenu(menu, project);
+            if (ArchiveGroup.Matches(project.Group)) AddArchiveAction(menu);
+        }
+
+        private void AddGroupMenu(ContextMenu menu, ProjectOverview project)
+        {
             var moveToGroup = new System.Windows.Controls.MenuItem { Header = "Move to group" };
             menu.Items.Add(moveToGroup);
 
@@ -836,25 +821,25 @@ namespace ControlTower.Desktop
                 }
             };
             moveToGroup.Items.Add(newGroup);
+        }
 
-            if (ArchiveGroup.Matches(project.Group))
+        private void AddArchiveAction(ContextMenu menu)
+        {
+            menu.Items.Add(new Separator());
+            var syncArchives = new MenuItem { Header = "Sync all archives now" };
+            syncArchives.IsEnabled = _session?.ArchiveSyncService != null &&
+                !string.IsNullOrWhiteSpace(_session.ArchiveStorageRootPath);
+            if (!syncArchives.IsEnabled)
             {
-                menu.Items.Add(new System.Windows.Controls.Separator());
-                var syncArchives = new System.Windows.Controls.MenuItem { Header = "Sync all archives now" };
-                syncArchives.IsEnabled = _session?.ArchiveSyncService != null &&
-                    !string.IsNullOrWhiteSpace(_session.ArchiveStorageRootPath);
-                if (!syncArchives.IsEnabled)
-                {
-                    syncArchives.ToolTip =
-                        "Archive syncing is disabled until the archive storage setting is corrected.";
-                }
-                syncArchives.Click += async (_, _) =>
-                {
-                    await _viewModel.RunArchiveSyncAsync();
-                    ShowArchiveSyncBlockedDialogIfNeeded(_viewModel.LastArchiveSyncOutcome);
-                };
-                menu.Items.Add(syncArchives);
+                syncArchives.ToolTip =
+                    "Archive syncing is disabled until the archive storage setting is corrected.";
             }
+            syncArchives.Click += async (_, _) =>
+            {
+                await _viewModel.RunArchiveSyncAsync();
+                ShowArchiveSyncBlockedDialogIfNeeded(_viewModel.LastArchiveSyncOutcome);
+            };
+            menu.Items.Add(syncArchives);
         }
 
         /// <summary>

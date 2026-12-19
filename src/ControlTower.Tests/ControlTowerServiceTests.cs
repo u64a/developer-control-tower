@@ -211,6 +211,28 @@ public class ControlTowerServiceTests
     // ---- LoadPortfolio ----------------------------------------------------
 
     [Fact]
+    public void LoadProjectDefinitions_FiltersOnceWithoutReadingBoardsOrSnapshots()
+    {
+        var profile = new WorkspaceProfile { Id = Guid.NewGuid(), Name = "Focused" };
+        profile.Members.Add("first");
+        profile.Members.Add("second");
+        var t = Build(profile);
+        foreach (var id in new[] { "first", "hidden", "second" })
+        {
+            t.portfolio.Index.Projects.Add(new ProjectRef { Id = id, Path = id });
+            t.projects.Map[id] = new ProjectLoadResult { Project = NewProject("same", id) };
+        }
+
+        var definition = Assert.Single(t.svc.LoadProjectDefinitions());
+
+        Assert.Equal("first", definition.Locations.LocalPath);
+        Assert.Equal(new[] { "first", "second" }, t.projects.LoadedPaths);
+        Assert.Equal(0, t.board.LoadCallCount);
+        Assert.Equal(0, t.store.LoadCount);
+        Assert.Equal(0, t.scanner.ScanCount);
+    }
+
+    [Fact]
     public void LoadPortfolio_Happy_ReturnsOneOverviewPerProject()
     {
         var t = Build();

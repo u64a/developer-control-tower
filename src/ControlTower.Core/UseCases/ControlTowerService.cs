@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using ControlTower.Core.Composition;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
@@ -16,6 +17,7 @@ namespace ControlTower.Core.UseCases
         private readonly IPlanningBoardProvider _planningBoardProvider;
         private readonly IRepoScanner _repoScanner;
         private readonly ISnapshotStore _snapshotStore;
+        private readonly object _snapshotWriteLock = new();
         private readonly ILaunchService _launchService;
         private readonly IProjectRegistrationService _projectRegistrationService;
         private readonly IRoadmapResolver _roadmapResolver;
@@ -69,8 +71,14 @@ namespace ControlTower.Core.UseCases
         }
 
         public IReadOnlyList<ProjectOverview> LoadPortfolio()
+            => LoadProjectedProjects(reference => LoadProject(reference, false), overview => overview.Id);
+
+        /// <summary>Read only the active profile's definitions, without composing overviews or reading snapshots.</summary>
+        public IReadOnlyList<ProjectDefinition> LoadProjectDefinitions()
+            => LoadProjectedProjects(GetProjectDefinition, project => project.Id);
+
+        private IReadOnlyList<T> LoadProjectedProjects<T>(Func<ProjectRef, T> load, Func<T, string> getId)
         {
-            var results = new List<ProjectOverview>();
             var portfolio = _portfolioProvider.LoadPortfolio();
 
             // Profile projection is applied to canonical ProjectRef identities
@@ -80,25 +88,16 @@ namespace ControlTower.Core.UseCases
             var projectedProjects = WorkspaceProfilePolicy.FilterProjects(
                 portfolio.Projects,
                 _activeProfile);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deduped = new List<T>(projectedProjects.Count);
             foreach (var projectRef in projectedProjects)
             {
-                results.Add(LoadProject(projectRef, false));
-            }
-
-            // Dedup by canonical stable id: collapse only overviews that carry a REAL,
-            // stable id (i.e. not null/empty and not a sentinel prefix like "missing." or
-            // "invalid."). Sentinel/unstable ids are NEVER collapsed — each unconfigured
-            // project folder must always appear as its own distinct row, regardless of how
-            // many share the same shared-sentinel literal. This guards against data loss
-            // when many projects have no project.yml (all would compose to "missing.project"
-            // and, if collapsed, all but the first would vanish from the portfolio list).
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var deduped = new List<ProjectOverview>(results.Count);
-            foreach (var overview in results)
-            {
-                if (ProjectIdentity.IsUnstable(overview.Id) || seen.Add(overview.Id))
+                var project = load(projectRef);
+                var id = getId(project);
+                // Unconfigured folders can share a sentinel id; each still needs its own row.
+                if (ProjectIdentity.IsUnstable(id) || seen.Add(id))
                 {
-                    deduped.Add(overview);
+                    deduped.Add(project);
                 }
             }
 
@@ -111,6 +110,9 @@ namespace ControlTower.Core.UseCases
         }
 
         public ProjectOverview LoadProject(ProjectRef projectRef, ScanPolicy policy)
+            => LoadProject(projectRef, policy, CancellationToken.None);
+
+        public ProjectOverview LoadProject(ProjectRef projectRef, ScanPolicy policy, CancellationToken cancellationToken)
         {
             var issues = new List<ValidationIssue>();
             var metadataRoot = ResolveMetadataRoot(projectRef);
@@ -146,7 +148,7 @@ namespace ControlTower.Core.UseCases
             }
             AddIssues(issues, planningBoardResult.Issues);
 
-            RepoSnapshot snapshot = ResolveSnapshot(project, projectRef, policy);
+            RepoSnapshot snapshot = ResolveSnapshot(project, projectRef, policy, cancellationToken);
 
             var overview = ProjectContextComposer.Compose(project, productResult.Summary, planningBoardResult.Summary, snapshot, issues);
 
@@ -187,47 +189,31 @@ namespace ControlTower.Core.UseCases
             return overview;
         }
 
-        private RepoSnapshot ResolveSnapshot(ProjectDefinition project, ProjectRef projectRef, ScanPolicy policy)
+        private RepoSnapshot ResolveSnapshot(ProjectDefinition project, ProjectRef projectRef, ScanPolicy policy,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (policy == ScanPolicy.CacheOnly)
             {
                 return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
             }
 
+            var repoPath = projectRef.Path;
+            var local = project.Locations?.LocalPath;
             if (policy == ScanPolicy.LocalOnly)
             {
-                // Never probe SSH on the automatic seed: scan a local clone only
-                // when it actually exists, else fall back to cached state.
-                var local = project.Locations == null ? null : project.Locations.LocalPath;
-                if (!string.IsNullOrWhiteSpace(local) && Directory.Exists(local))
-                {
-                    var localSnap = _repoScanner.Scan(local);
-                    if (localSnap != null)
-                    {
-                        localSnap.ScannedAtUtc = DateTime.UtcNow;
-                        if (!string.IsNullOrWhiteSpace(project.Id))
-                        {
-                            _snapshotStore.Save(project.Id, localSnap);
-                        }
-                    }
-                    return localSnap;
-                }
-
-                return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
+                // Automatic scans must never fall back to an SSH probe.
+                if (string.IsNullOrWhiteSpace(local) || !Directory.Exists(local))
+                    return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
+                repoPath = local;
             }
-
-            // FullExplicit — user-invoked; may probe SSH-hosted repositories.
-            var repoPath = projectRef.Path;
-            if (project.Locations != null &&
-                !string.IsNullOrWhiteSpace(project.Locations.SshTarget))
+            else if (!string.IsNullOrWhiteSpace(project.Locations?.SshTarget))
             {
                 repoPath = project.Locations.SshTarget;
             }
-            else if (project.Locations != null &&
-                     !string.IsNullOrWhiteSpace(project.Locations.LocalPath) &&
-                     Directory.Exists(project.Locations.LocalPath))
+            else if (!string.IsNullOrWhiteSpace(local) && Directory.Exists(local))
             {
-                repoPath = project.Locations.LocalPath;
+                repoPath = local;
             }
 
             var snapshot = _repoScanner.Scan(repoPath);
@@ -236,7 +222,12 @@ namespace ControlTower.Core.UseCases
                 snapshot.ScannedAtUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(project.Id))
                 {
-                    _snapshotStore.Save(project.Id, snapshot);
+                    // Never let a delayed writer pass the check, pause, then overwrite a newer save.
+                    lock (_snapshotWriteLock)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _snapshotStore.Save(project.Id, snapshot);
+                    }
                 }
             }
             return snapshot;
@@ -259,13 +250,7 @@ namespace ControlTower.Core.UseCases
 
                 // Saving rewrites the file from the in-memory model, so never
                 // save one that did not load cleanly.
-                if (portfolio.Issues != null)
-                {
-                    foreach (var issue in portfolio.Issues)
-                    {
-                        if (issue != null && issue.Severity == IssueSeverity.Error) return 0;
-                    }
-                }
+                if (portfolio.LoadError != null) return 0;
 
                 var updated = 0;
                 foreach (var projectRef in portfolio.Projects)
@@ -274,7 +259,7 @@ namespace ControlTower.Core.UseCases
                     if (!string.IsNullOrWhiteSpace(projectRef.RemoteUrl)) continue;
 
                     var snapshot = _snapshotStore.Load(projectRef.Id);
-                    if (snapshot == null || !snapshot.IsAvailable) continue;
+                    if (snapshot == null || !snapshot.IsAvailable || snapshot.OriginHasCredentials) continue;
 
                     var origin = (snapshot.OriginUrl ?? string.Empty).Trim();
                     if (!RestoreInputBuilder.LooksLikeCloneUrl(origin) || UrlSanitizer.HasCredentials(origin)) continue;

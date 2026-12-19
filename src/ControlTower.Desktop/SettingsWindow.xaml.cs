@@ -13,6 +13,7 @@ using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
 using ControlTower.Desktop.Bootstrap;
+using ControlTower.Desktop.ViewModels;
 using ControlTower.Infrastructure.Configuration;
 using ControlTower.Infrastructure.Credentials;
 using ControlTower.Infrastructure.Diagnostics;
@@ -36,7 +37,6 @@ namespace ControlTower.Desktop
         private readonly CancellationTokenSource _updateCheckCts = new CancellationTokenSource();
 
         private readonly ObservableCollection<StoreEntry> _stores = new();
-        private bool _isSshSelected;
         private bool _loadingAppearance;
         private readonly LaunchEnvironmentCatalog _launchEnvironments;
         private readonly Dictionary<string, LaunchEnvironmentOverride> _builtInEnvironmentEntries =
@@ -106,7 +106,31 @@ namespace ControlTower.Desktop
             LibraryPathTextBox.Text = libraryPath ?? string.Empty;
             LogFolderText.Text = AppLogger.LogFolder;
 
-            // Hydrate the Appearance section from the live theme and accent preferences.
+            LoadAppearance();
+            LoadUpdateOptions();
+            ArchiveStorageRootTextBox.Text = archiveStorageRoot ?? string.Empty;
+            UpdateEffectiveArchiveStorageRootText(effectiveArchiveStorageRoot);
+
+            if (_uninstallService == null || !_uninstallService.IsAvailable)
+                AppManagementPanel.Visibility = Visibility.Collapsed;
+
+            foreach (var store in currentStores ?? Array.Empty<RepoStore>())
+                _stores.Add(new StoreEntry(store));
+            StoreListBox.ItemsSource = _stores;
+            StoreListBox.DisplayMemberPath = nameof(StoreEntry.DisplayLabel);
+
+            if (_restoreServices == null)
+            {
+                RestoreFromGitButton.IsEnabled = false;
+                ScanFoldersButton.IsEnabled = false;
+                RestoreUnavailableText.Visibility = Visibility.Visible;
+            }
+
+            Closed += (_, _) => { try { _updateCheckCts.Cancel(); } catch { } };
+        }
+
+        private void LoadAppearance()
+        {
             _loadingAppearance = true;
             var app = Application.Current as App;
             var themeSelection = app?.ThemeSelection ?? ThemeSelection.Default;
@@ -115,13 +139,13 @@ namespace ControlTower.Desktop
             AccentCombo.SelectedIndex =
                 app?.AccentPreference == AccentPreference.WindowsAccent ? 1 : 0;
             _loadingAppearance = false;
+        }
 
-            // Hydrate the Updates section from the bound UpdateOptions.
+        private void LoadUpdateOptions()
+        {
             UpdateBranchTextBox.Text = _initialUpdateOptions.Branch ?? string.Empty;
             UpdateAutoCheckBox.IsChecked = _initialUpdateOptions.AutoCheckOnLaunch;
             UpdateRepoRootTextBox.Text = _initialUpdateOptions.RepoRootOverride ?? string.Empty;
-            ArchiveStorageRootTextBox.Text = archiveStorageRoot ?? string.Empty;
-            UpdateEffectiveArchiveStorageRootText(effectiveArchiveStorageRoot);
 
             if (_updateService == null)
             {
@@ -145,32 +169,6 @@ namespace ControlTower.Desktop
                 UpdateModeText.Text =
                     "Developer installations update by pulling and publishing the configured source clone.";
             }
-
-            if (_uninstallService == null || !_uninstallService.IsAvailable)
-            {
-                AppManagementPanel.Visibility = Visibility.Collapsed;
-            }
-
-            if (currentStores != null)
-            {
-                foreach (var store in currentStores)
-                {
-                    _stores.Add(StoreEntry.FromModel(store));
-                }
-            }
-
-            StoreListBox.ItemsSource = _stores;
-            StoreListBox.DisplayMemberPath = "DisplayLabel";
-
-            // Restore section: visible only when the host wired restore services.
-            if (_restoreServices == null)
-            {
-                RestoreFromGitButton.IsEnabled = false;
-                ScanFoldersButton.IsEnabled = false;
-                RestoreUnavailableText.Visibility = Visibility.Visible;
-            }
-
-            Closed += (_, _) => { try { _updateCheckCts.Cancel(); } catch { } };
         }
 
         private void AccentComboChanged(object sender, SelectionChangedEventArgs e)
@@ -347,14 +345,14 @@ namespace ControlTower.Desktop
         private void AddLocalStoreClick(object sender, RoutedEventArgs e)
         {
             var id = GenerateStoreId("local");
-            _stores.Add(StoreEntry.FromModel(RepoStoreDefaults.NewLocal(id)));
+            _stores.Add(new StoreEntry(RepoStoreDefaults.NewLocal(id)));
             StoreListBox.SelectedIndex = _stores.Count - 1;
         }
 
         private void AddSshStoreClick(object sender, RoutedEventArgs e)
         {
             var id = GenerateStoreId("ssh");
-            _stores.Add(StoreEntry.FromModel(RepoStoreDefaults.NewSsh(id)));
+            _stores.Add(new StoreEntry(RepoStoreDefaults.NewSsh(id)));
             StoreListBox.SelectedIndex = _stores.Count - 1;
         }
 
@@ -392,7 +390,7 @@ namespace ControlTower.Desktop
         private void BrowseStoreRootClick(object sender, RoutedEventArgs e)
         {
             var selected = StoreListBox.SelectedItem as StoreEntry;
-            if (selected == null || _isSshSelected)
+            if (selected == null || selected.IsSsh)
             {
                 return;
             }
@@ -407,16 +405,16 @@ namespace ControlTower.Desktop
             };
             if (dlg.ShowDialog(this) == true)
             {
-                StoreRootTextBox.Text = dlg.FolderName;
+                selected.Root = dlg.FolderName;
             }
         }
 
         private void StoreListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            // Save current fields back to the previously selected store
-            SaveCurrentFieldsToStore();
-
             var selected = StoreListBox.SelectedItem as StoreEntry;
+            StoreDetailPanel.DataContext = selected;
+            SshPasswordBox.Clear();
+            HideRevealedPassword();
             if (selected == null)
             {
                 StoreDetailPanel.Visibility = Visibility.Collapsed;
@@ -424,11 +422,7 @@ namespace ControlTower.Desktop
             }
 
             StoreDetailPanel.Visibility = Visibility.Visible;
-            StoreIdTextBox.Text = selected.Id;
-            StoreRootTextBox.Text = selected.Root;
-
-            _isSshSelected = string.Equals(selected.Type, "ssh", StringComparison.OrdinalIgnoreCase);
-            var sshVisibility = _isSshSelected ? Visibility.Visible : Visibility.Collapsed;
+            var sshVisibility = selected.IsSsh ? Visibility.Visible : Visibility.Collapsed;
 
             HostLabel.Visibility = sshVisibility;
             StoreHostTextBox.Visibility = sshVisibility;
@@ -438,23 +432,12 @@ namespace ControlTower.Desktop
             StorePortTextBox.Visibility = sshVisibility;
             CredentialPanel.Visibility = sshVisibility;
             // Local-store-only browse affordance.
-            BrowseStoreRootButton.Visibility = _isSshSelected ? Visibility.Collapsed : Visibility.Visible;
+            BrowseStoreRootButton.Visibility = selected.IsSsh ? Visibility.Collapsed : Visibility.Visible;
 
-            if (_isSshSelected)
+            if (selected.IsSsh)
             {
-                StoreHostTextBox.Text = selected.Host;
-                StoreUserTextBox.Text = selected.User;
-                StorePortTextBox.Text = selected.Port > 0 ? selected.Port.ToString() : "22";
-                SshPasswordBox.Password = string.Empty;
-                HideRevealedPassword();
-
-                // Show credential status
-                var credTarget = selected.CredentialTarget;
-                if (string.IsNullOrWhiteSpace(credTarget))
-                {
-                    credTarget = $"DCT-SSH-{selected.Id}";
-                }
-                var existing = _credentialStore.GetPassword(credTarget);
+                var existing = _credentialStore.GetPassword(selected.EffectiveCredentialTarget);
+                CredentialStatusText.Foreground = (Brush)FindResource("SecondaryTextBrush");
                 CredentialStatusText.Text = string.IsNullOrEmpty(existing)
                     ? "No password stored."
                     : "Password is saved in Windows Credential Manager.";
@@ -464,7 +447,7 @@ namespace ControlTower.Desktop
         private void SavePasswordClick(object sender, RoutedEventArgs e)
         {
             var selected = StoreListBox.SelectedItem as StoreEntry;
-            if (selected == null || !_isSshSelected)
+            if (selected == null || !selected.IsSsh)
             {
                 return;
             }
@@ -477,9 +460,7 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var credTarget = !string.IsNullOrWhiteSpace(selected.CredentialTarget)
-                ? selected.CredentialTarget
-                : $"DCT-SSH-{selected.Id}";
+            var credTarget = selected.EffectiveCredentialTarget;
 
             selected.CredentialTarget = credTarget;
             _credentialStore.SetPassword(credTarget, password);
@@ -491,19 +472,19 @@ namespace ControlTower.Desktop
         private async void TestConnectionClick(object sender, RoutedEventArgs e)
         {
             var selected = StoreListBox.SelectedItem as StoreEntry;
-            if (selected == null || !_isSshSelected)
+            if (selected == null || !selected.IsSsh)
             {
                 return;
             }
 
-            SaveCurrentFieldsToStore();
-
-            var host = selected.Host;
-            var user = selected.User;
-            int port = selected.Port > 0 ? selected.Port : 22;
-            var credTarget = !string.IsNullOrWhiteSpace(selected.CredentialTarget)
-                ? selected.CredentialTarget
-                : $"DCT-SSH-{selected.Id}";
+            if (!selected.TryGetPort(out var port))
+            {
+                ShowConnectionFailure(SshResult.Fail("Port must be between 1 and 65535."));
+                return;
+            }
+            var host = selected.Host?.Trim();
+            var user = selected.User?.Trim();
+            var credTarget = selected.EffectiveCredentialTarget;
 
             var password = _credentialStore.GetPassword(credTarget);
             if (string.IsNullOrEmpty(password))
@@ -520,69 +501,59 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            TestConnectionButton.IsEnabled = false;
+            StoreListBox.IsEnabled = StoreActions.IsEnabled = StoreDetailPanel.IsEnabled = false;
             TestConnectionProgress.Visibility = Visibility.Visible;
             CredentialStatusText.Text = "Testing connection...";
             CredentialStatusText.Foreground = FindResource("SecondaryTextBrush") as System.Windows.Media.Brush
                 ?? CredentialStatusText.Foreground;
 
+            bool StillSelected() => IsLoaded && ReferenceEquals(StoreListBox.SelectedItem, selected);
+
             try
             {
-                var result = await Task.Run(() => _sshService.TestConnection(host, port, user, password))
-                    .ConfigureAwait(true);
-
-                if (result.Success)
+                var result = await TestStoreAsync(
+                    () => _sshService.TestConnection(host, port, user, password),
+                    () => CaptureHostFingerprint(host, port, user, password),
+                    fingerprint => PromptTrustHost(host, port, fingerprint),
+                    fingerprint => PersistTrustedHostKey(host, port, fingerprint, out var error) ? null : error,
+                    StillSelected);
+                if (!StillSelected()) return;
+                if (result == null)
+                {
+                    CredentialStatusText.Text = "Connection cancelled. Host key not trusted.";
+                }
+                else if (result.Success)
                 {
                     ShowConnectionSuccess();
-                    return;
                 }
-
-                // ADR-005: first-time host. Offer explicit user confirmation
-                // and persist the fingerprint via the host-key catalog only
-                // after the user agrees to trust it.
-                if (string.Equals(result.Code, "ssh/host-key-unconfirmed", StringComparison.Ordinal))
-                {
-                    var fingerprint = await Task.Run(
-                        () => CaptureHostFingerprint(host, port, user, password)).ConfigureAwait(true);
-
-                    if (await PromptTrustHostAsync(host, port, fingerprint))
-                    {
-                        if (PersistTrustedHostKey(host, port, fingerprint, out var persistError))
-                        {
-                            var retry = await Task.Run(
-                                () => _sshService.TestConnection(host, port, user, password))
-                                .ConfigureAwait(true);
-
-                            if (retry.Success)
-                            {
-                                ShowConnectionSuccess();
-                            }
-                            else
-                            {
-                                ShowConnectionFailure(retry);
-                            }
-                        }
-                        else
-                        {
-                            ShowConnectionFailure(SshResult.Fail("ssh/host-key-persist-failed", persistError));
-                        }
-                    }
-                    else
-                    {
-                        CredentialStatusText.Text = "Connection cancelled. Host key not trusted.";
-                        CredentialStatusText.Foreground = FindResource("SecondaryTextBrush") as System.Windows.Media.Brush
-                            ?? CredentialStatusText.Foreground;
-                    }
-                    return;
-                }
-
-                ShowConnectionFailure(result);
+                else ShowConnectionFailure(result);
+            }
+            catch (Exception)
+            {
+                if (StillSelected()) ShowConnectionFailure(SshResult.Fail("The connection test could not be completed."));
             }
             finally
             {
                 TestConnectionProgress.Visibility = Visibility.Collapsed;
-                TestConnectionButton.IsEnabled = true;
+                StoreListBox.IsEnabled = StoreActions.IsEnabled = StoreDetailPanel.IsEnabled = true;
             }
+        }
+
+        internal static async Task<SshResult> TestStoreAsync(Func<SshResult> test, Func<string> capture,
+            Func<string, bool> confirm, Func<string, string> persist, Func<bool> stillSelected)
+        {
+            var result = await Task.Run(test);
+            if (!stillSelected()) return null;
+            if (result.Success || result.Code != "ssh/host-key-unconfirmed") return result;
+
+            var fingerprint = await Task.Run(capture);
+            if (!stillSelected() || !confirm(fingerprint) || string.IsNullOrWhiteSpace(fingerprint) || !stillSelected())
+                return null;
+
+            var error = persist(fingerprint);
+            if (error != null) return SshResult.Fail("ssh/host-key-persist-failed", error);
+            var retry = await Task.Run(test);
+            return stillSelected() ? retry : null;
         }
 
         private void ShowConnectionSuccess()
@@ -627,9 +598,8 @@ namespace ControlTower.Desktop
             return capture.Fingerprint;
         }
 
-        private async Task<bool> PromptTrustHostAsync(string host, int port, string fingerprint)
+        private bool PromptTrustHost(string host, int port, string fingerprint)
         {
-            await Task.Yield();
             var title = "Trust SSH host?";
             var body =
                 $"First-time connection to {host}:{port}.\n\n" +
@@ -677,9 +647,9 @@ namespace ControlTower.Desktop
                 }
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                error = ex.Message;
+                error = "Could not save the trusted host key.";
                 return false;
             }
         }
@@ -704,54 +674,28 @@ namespace ControlTower.Desktop
 
         private void SaveClick(object sender, RoutedEventArgs e)
         {
-            SaveCurrentFieldsToStore();
-
-            // Validate
-            foreach (var store in _stores)
-            {
-                if (string.IsNullOrWhiteSpace(store.Id))
-                {
-                    MessageBox.Show(this, "All stores must have an ID.", "Validation",
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-
-                if (string.IsNullOrWhiteSpace(store.Root))
-                {
-                    MessageBox.Show(this, $"Store '{store.Id}' must have a root path.", "Validation",
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-
-                if (store.Type == "ssh" && string.IsNullOrWhiteSpace(store.Host))
-                {
-                    MessageBox.Show(this, $"SSH store '{store.Id}' must have a host.", "Validation",
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-            }
-
-            // Check for duplicate IDs
-            var ids = _stores.Select(s => s.Id.ToLowerInvariant()).ToList();
-            if (ids.Distinct().Count() != ids.Count)
-            {
-                MessageBox.Show(this, "Store IDs must be unique.", "Validation",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            ResultStores = _stores.Select(s => s.ToModel()).ToList();
-            ResultLibraryPath = (LibraryPathTextBox.Text ?? string.Empty).Trim();
-            ResultUpdateOptions = CaptureUpdateOptions();
-            ResultDefaultLaunchEnvironment = CaptureDefaultLaunchEnvironment();
-            ResultLaunchEnvironments = CaptureLaunchEnvironments();
-            if (!TryCaptureArchiveStorageRoot())
-            {
-                return;
-            }
+            if (!TryCaptureSettings(CaptureUpdateOptions())) return;
             Saved = true;
             DialogResult = true;
             Close();
+        }
+
+        private bool TryCaptureSettings(UpdateOptions options)
+        {
+            if (!StoreEntry.TryCapture(_stores, out var stores, out var error))
+            {
+                MessageBox.Show(this, error, "Validation",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+
+            if (!TryCaptureArchiveStorageRoot()) return false;
+            ResultStores = stores;
+            ResultLibraryPath = (LibraryPathTextBox.Text ?? string.Empty).Trim();
+            ResultUpdateOptions = options;
+            ResultDefaultLaunchEnvironment = CaptureDefaultLaunchEnvironment();
+            ResultLaunchEnvironments = CaptureLaunchEnvironments();
+            return true;
         }
 
         // ------------------------------------------- custom launch environments
@@ -1076,15 +1020,8 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var current = result.Provider == UpdateProviderKind.PackagedRelease
-                ? (string.IsNullOrWhiteSpace(result.CurrentVersion)
-                    ? "(unknown)"
-                    : result.CurrentVersion)
-                : (string.IsNullOrWhiteSpace(result.CurrentSha)
-                    ? "(unknown)"
-                    : (result.CurrentSha.Length >= 8
-                        ? result.CurrentSha.Substring(0, 8)
-                        : result.CurrentSha));
+            if (!IsLoaded) return;
+            var current = UpdateConfirmDialog.CurrentBuild(result);
             UpdateStatusText.Text =
                 $"Last check: {DateTime.Now:HH:mm:ss}. Current build: {current}. {result.Message}";
             UpdateStatusText.Foreground = TryFindResource("SecondaryTextBrush") as Brush ?? UpdateStatusText.Foreground;
@@ -1093,22 +1030,17 @@ namespace ControlTower.Desktop
             // current state — even when there's nothing to update.
             try
             {
-                var dlg = new UpdateConfirmDialog(_updateService, result) { Owner = this };
+                var dlg = new UpdateConfirmDialog(_updateService, result)
+                {
+                    Owner = this,
+                    BeforeLaunch = () => TryCaptureSettings(options)
+                };
                 dlg.ShowDialog();
                 if (dlg.Confirmed)
                 {
                     // Persist the user's freshly edited options through Save
                     // so the relaunched app uses them, then let the host
                     // shut us down to release the exe for the updater.
-                    ResultStores = _stores.Select(s => s.ToModel()).ToList();
-                    ResultLibraryPath = (LibraryPathTextBox.Text ?? string.Empty).Trim();
-                    ResultUpdateOptions = options;
-                    ResultDefaultLaunchEnvironment = CaptureDefaultLaunchEnvironment();
-                    ResultLaunchEnvironments = CaptureLaunchEnvironments();
-                    if (!TryCaptureArchiveStorageRoot())
-                    {
-                        return;
-                    }
                     Saved = true;
                     UpdateLaunched = true;
                     DialogResult = true;
@@ -1240,49 +1172,9 @@ namespace ControlTower.Desktop
             Close();
         }
 
-        private void SaveCurrentFieldsToStore()
-        {
-            var selected = StoreListBox.SelectedItem as StoreEntry;
-            if (selected == null)
-            {
-                return;
-            }
-
-            var oldId = selected.Id;
-            selected.Id = (StoreIdTextBox.Text ?? string.Empty).Trim();
-            selected.Root = (StoreRootTextBox.Text ?? string.Empty).Trim();
-
-            if (_isSshSelected)
-            {
-                selected.Host = (StoreHostTextBox.Text ?? string.Empty).Trim();
-                selected.User = (StoreUserTextBox.Text ?? string.Empty).Trim();
-                if (int.TryParse(StorePortTextBox.Text, out int port))
-                {
-                    selected.Port = port;
-                }
-                if (string.IsNullOrWhiteSpace(selected.CredentialTarget))
-                {
-                    selected.CredentialTarget = $"DCT-SSH-{selected.Id}";
-                }
-            }
-
-            // Refresh display label in listbox
-            if (oldId != selected.Id)
-            {
-                var idx = StoreListBox.SelectedIndex;
-                StoreListBox.ItemsSource = null;
-                StoreListBox.ItemsSource = _stores;
-                StoreListBox.DisplayMemberPath = "DisplayLabel";
-                if (idx >= 0 && idx < _stores.Count)
-                {
-                    StoreListBox.SelectedIndex = idx;
-                }
-            }
-        }
-
         private string GenerateStoreId(string prefix)
         {
-            var existing = _stores.Select(s => s.Id.ToLowerInvariant()).ToHashSet();
+            var existing = _stores.Select(s => s.Id?.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!existing.Contains(prefix))
             {
                 return prefix;
@@ -1300,45 +1192,5 @@ namespace ControlTower.Desktop
             return $"{prefix}-{Guid.NewGuid().ToString("N").Substring(0, 4)}";
         }
 
-        private sealed class StoreEntry
-        {
-            public string Id { get; set; } = string.Empty;
-            public string Type { get; set; } = "local";
-            public string Root { get; set; } = string.Empty;
-            public string Host { get; set; } = string.Empty;
-            public string User { get; set; } = string.Empty;
-            public int Port { get; set; }
-            public string CredentialTarget { get; set; } = string.Empty;
-
-            public string DisplayLabel => $"[{Type}] {Id}  —  {Root}";
-
-            public static StoreEntry FromModel(RepoStore store)
-            {
-                return new StoreEntry
-                {
-                    Id = store.Id,
-                    Type = store.Type,
-                    Root = store.Root,
-                    Host = store.Host,
-                    User = store.User,
-                    Port = store.Port,
-                    CredentialTarget = store.CredentialTarget
-                };
-            }
-
-            public RepoStore ToModel()
-            {
-                return new RepoStore
-                {
-                    Id = Id,
-                    Type = Type,
-                    Root = Root,
-                    Host = Host,
-                    User = User,
-                    Port = Port,
-                    CredentialTarget = CredentialTarget
-                };
-            }
-        }
     }
 }

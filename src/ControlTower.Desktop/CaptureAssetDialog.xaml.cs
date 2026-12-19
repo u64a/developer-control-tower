@@ -1,39 +1,33 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
-using ControlTower.Core.UseCases;
 
 namespace ControlTower.Desktop
 {
     public partial class CaptureAssetDialog : Window
     {
         private readonly IAssetCaptureService _captureService;
-        private readonly ILibraryProvider _libraryProvider;
-        private readonly ControlTowerService _controlTowerService;
         private readonly string _libraryRoot;
-        private LibraryIndex _index;
+        private readonly LibraryIndex _index;
 
         public bool Captured { get; private set; }
         public string CapturedAssetId { get; private set; }
 
-        public CaptureAssetDialog(
-            ILibraryProvider libraryProvider,
+        internal CaptureAssetDialog(
+            LibraryIndex index,
             IAssetCaptureService captureService,
-            ControlTowerService controlTowerService,
+            IReadOnlyList<AssetProjectChoice> projects,
             string libraryRoot)
         {
             InitializeComponent();
 
-            _libraryProvider = libraryProvider;
             _captureService = captureService;
-            _controlTowerService = controlTowerService;
             _libraryRoot = libraryRoot;
-
-            _index = libraryProvider.LoadLibrary(libraryRoot);
+            _index = index;
 
             // Populate types from library
             foreach (var t in _index.AssetTypes)
@@ -45,48 +39,14 @@ namespace ControlTower.Desktop
                 TypeComboBox.SelectedIndex = 0;
             }
 
-            // Populate projects (local and SSH).
-            foreach (var overview in _controlTowerService.LoadPortfolio())
-            {
-                var def = _controlTowerService.GetProjectDefinition(
-                    new ProjectRef { Id = overview.Id, Path = overview.SourcePath });
-
-                bool isSsh = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.SshTarget);
-                bool localExists = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.LocalPath)
-                    && Directory.Exists(def.Locations.LocalPath);
-                bool usable = isSsh || localExists;
-
-                var item = new ComboBoxItem
-                {
-                    Tag = def,
-                    Content = overview.DisplayName +
-                              (isSsh ? "  —  SSH" : string.Empty) +
-                              (!usable ? "  —  (no local path)" : string.Empty),
-                    IsEnabled = usable,
-                };
-                ProjectComboBox.Items.Add(item);
-            }
-
-            foreach (ComboBoxItem item in ProjectComboBox.Items)
-            {
-                if (item.IsEnabled)
-                {
-                    ProjectComboBox.SelectedItem = item;
-                    break;
-                }
-            }
+            AssetProjectChoice.Populate(ProjectComboBox, projects);
         }
 
-        private ProjectDefinition SelectedProject
-            => (ProjectComboBox.SelectedItem as ComboBoxItem)?.Tag as ProjectDefinition;
+        private AssetProjectChoice SelectedProject
+            => (ProjectComboBox.SelectedItem as ComboBoxItem)?.Tag as AssetProjectChoice;
 
         private AssetType SelectedType
             => (TypeComboBox.SelectedItem as ComboBoxItem)?.Tag as AssetType;
-
-        private bool SelectedIsSsh
-            => !string.IsNullOrWhiteSpace(SelectedProject?.Locations?.SshTarget);
 
         private void ProjectComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -98,13 +58,13 @@ namespace ControlTower.Desktop
             var project = SelectedProject;
             if (project == null) return;
 
-            if (SelectedIsSsh)
+            if (project.IsSsh)
             {
                 // Remote relative path mode — Browse not available.
                 BrowseButton.IsEnabled = false;
                 SourceFolderTextBox.Text = string.Empty;
                 SourceHintText.Text =
-                    "SSH project (" + project.Locations.SshTarget + "). " +
+                    "SSH project (" + project.Root + "). " +
                     "Type the asset folder's path INSIDE the project root, " +
                     "e.g. '.github/skills/my-skill' or 'docs/templates'. " +
                     "Files will be downloaded via SFTP.";
@@ -112,7 +72,7 @@ namespace ControlTower.Desktop
             else
             {
                 BrowseButton.IsEnabled = true;
-                SourceFolderTextBox.Text = project.Locations?.LocalPath ?? string.Empty;
+                SourceFolderTextBox.Text = project.Root;
                 SourceHintText.Text = string.Empty;
             }
         }
@@ -121,7 +81,7 @@ namespace ControlTower.Desktop
         {
             var initial = !string.IsNullOrWhiteSpace(SourceFolderTextBox.Text)
                 ? SourceFolderTextBox.Text
-                : SelectedProject?.Locations?.LocalPath;
+                : SelectedProject?.Root;
 
             var dlg = new Microsoft.Win32.OpenFolderDialog
             {
@@ -151,7 +111,7 @@ namespace ControlTower.Desktop
             if (type == null) { ShowStatus("Pick an asset type.", true); return; }
             if (string.IsNullOrWhiteSpace(sourceText))
             {
-                ShowStatus(SelectedIsSsh
+                ShowStatus(project.IsSsh
                     ? "Enter a remote path inside the project root."
                     : "Pick a source folder.", true);
                 return;
@@ -159,22 +119,22 @@ namespace ControlTower.Desktop
             if (string.IsNullOrWhiteSpace(assetId)) { ShowStatus("Asset id is required.", true); return; }
 
             CaptureButton.IsEnabled = false;
-            ShowStatus(SelectedIsSsh ? "Downloading via SFTP..." : "Capturing...", false);
+            ShowStatus(project.IsSsh ? "Downloading via SFTP..." : "Capturing...", false);
             System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
                 () => { }, System.Windows.Threading.DispatcherPriority.Render);
 
             AssetCaptureResult result;
-            if (SelectedIsSsh)
+            if (project.IsSsh)
             {
                 result = _captureService.CaptureFromSsh(
                     _libraryRoot, _index, assetId, type.Id,
-                    project.Locations.SshTarget, sourceText, project.Id);
+                    project.Root, sourceText, project.Id);
             }
             else
             {
                 // Defence-in-depth: source must live under the project root.
                 var srcFull = Path.GetFullPath(sourceText);
-                var rootFull = Path.GetFullPath(project.Locations.LocalPath)
+                var rootFull = Path.GetFullPath(project.Root)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 if (!srcFull.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(srcFull, rootFull, StringComparison.OrdinalIgnoreCase))

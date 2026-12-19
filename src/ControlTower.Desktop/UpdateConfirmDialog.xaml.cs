@@ -28,6 +28,12 @@ namespace ControlTower.Desktop
         }
 
         public bool Confirmed { get; private set; }
+        internal Func<bool> BeforeLaunch { get; init; }
+
+        internal static string CurrentBuild(UpdateCheckResult result) =>
+            result.Provider == UpdateProviderKind.PackagedRelease
+                ? ValueOrUnknown(result.CurrentVersion)
+                : ShortSha(result.CurrentSha);
 
         private void ApplyResult()
         {
@@ -41,7 +47,7 @@ namespace ControlTower.Desktop
                 BranchText.Text = string.IsNullOrWhiteSpace(_result.Channel)
                     ? "(package default)"
                     : _result.Channel;
-                CurrentShaText.Text = ValueOrUnknown(_result.CurrentVersion);
+                CurrentShaText.Text = CurrentBuild(_result);
                 TargetShaText.Text = ValueOrUnknown(_result.TargetVersion);
                 BehindText.Text = string.IsNullOrWhiteSpace(_result.Artifact)
                     ? "(resolved by channel)"
@@ -56,7 +62,7 @@ namespace ControlTower.Desktop
                 BranchText.Text = string.IsNullOrWhiteSpace(_result.ConfiguredBranch)
                     ? "(not configured)"
                     : _result.ConfiguredBranch;
-                CurrentShaText.Text = ShortSha(_result.CurrentSha);
+                CurrentShaText.Text = CurrentBuild(_result);
                 TargetShaText.Text = ShortSha(_result.RemoteSha);
                 BehindText.Text = _result.CommitsBehind > 0
                     ? _result.CommitsBehind + " commit" + (_result.CommitsBehind == 1 ? "" : "s")
@@ -213,7 +219,8 @@ namespace ControlTower.Desktop
 
         private async void UpdateNowClick(object sender, RoutedEventArgs e)
         {
-            if (_result.Status != UpdateStatus.UpdateAvailable)
+            if (_result.Status != UpdateStatus.UpdateAvailable || !UpdateButton.IsEnabled ||
+                _cts.IsCancellationRequested || BeforeLaunch?.Invoke() == false)
             {
                 return;
             }
@@ -223,11 +230,12 @@ namespace ControlTower.Desktop
                 ? "Preparing download..."
                 : "Preparing update...";
 
+            var acceptingProgress = true;
             try
             {
                 var progress = new Progress<int>(value =>
                 {
-                    if (_result.Provider == UpdateProviderKind.PackagedRelease)
+                    if (acceptingProgress && !_cts.IsCancellationRequested && _result.Provider == UpdateProviderKind.PackagedRelease)
                     {
                         StatusText.Text = $"Downloading update... {value}%";
                     }
@@ -235,6 +243,7 @@ namespace ControlTower.Desktop
                 var launchResult = await _updateService
                     .LaunchUpdateAsync(_result, _cts.Token, progress)
                     .ConfigureAwait(true);
+                if (_cts.IsCancellationRequested) return;
                 if (launchResult.Spawned)
                 {
                     Confirmed = true;
@@ -255,12 +264,14 @@ namespace ControlTower.Desktop
             }
             catch (Exception ex)
             {
+                if (_cts.IsCancellationRequested) return;
                 AppLogger.Error("Update", "LaunchUpdate threw: " + ex.Message, ex);
                 StatusText.Text = "Could not start the updater: " + ex.Message;
             }
             finally
             {
-                if (!Confirmed)
+                acceptingProgress = false;
+                if (!Confirmed && !_cts.IsCancellationRequested)
                 {
                     UpdateButton.IsEnabled = _result.Status == UpdateStatus.UpdateAvailable;
                 }

@@ -2,13 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Media;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
-using ControlTower.Core.UseCases;
 
 namespace ControlTower.Desktop
 {
@@ -19,18 +17,16 @@ namespace ControlTower.Desktop
         private readonly string _libraryRoot;
         private readonly IAssetTransferService _transferService;
         private readonly IAuditLogger _auditLogger;
-        private readonly ControlTowerService _controlTowerService;
-        private readonly HashSet<string> _preselectedProjectIds;
 
         private readonly ObservableCollection<TargetRow> _rows = new();
 
-        public PushToManyDialog(
+        internal PushToManyDialog(
             LibraryAsset asset,
             AssetType assetType,
             string libraryRoot,
             IAssetTransferService transferService,
             IAuditLogger auditLogger,
-            ControlTowerService controlTowerService,
+            IReadOnlyList<AssetProjectChoice> projects,
             IReadOnlyCollection<string> preselectedProjectIds = null)
         {
             InitializeComponent();
@@ -40,45 +36,18 @@ namespace ControlTower.Desktop
             _libraryRoot = libraryRoot;
             _transferService = transferService;
             _auditLogger = auditLogger;
-            _controlTowerService = controlTowerService;
-            _preselectedProjectIds = preselectedProjectIds == null
-                ? null
-                : new HashSet<string>(preselectedProjectIds, StringComparer.OrdinalIgnoreCase);
+            var preselected = new HashSet<string>(preselectedProjectIds ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
 
             AssetSubtitleText.Text = $"{asset.Id}  ·  {asset.TypeId}" +
                 (string.IsNullOrWhiteSpace(asset.Version) ? string.Empty : $"  ·  v{asset.Version}");
 
             ProjectListBox.ItemsSource = _rows;
-            PopulateProjects();
-        }
-
-        private void PopulateProjects()
-        {
-            foreach (var overview in _controlTowerService.LoadPortfolio())
+            foreach (var project in projects)
             {
-                var def = _controlTowerService.GetProjectDefinition(
-                    new ProjectRef { Id = overview.Id, Path = overview.SourcePath });
-
-                bool isSsh = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.SshTarget);
-                bool localExists = def?.Locations != null
-                    && !string.IsNullOrWhiteSpace(def.Locations.LocalPath)
-                    && Directory.Exists(def.Locations.LocalPath);
-                bool usable = isSsh || localExists;
-
-                var detail = isSsh
-                    ? "SSH (SFTP)"
-                    : localExists
-                        ? "Local"
-                        : "(no local path)";
-
                 _rows.Add(new TargetRow
                 {
-                    Project = def,
-                    DisplayName = overview.DisplayName,
-                    Detail = detail,
-                    Enabled = usable,
-                    Selected = usable && _preselectedProjectIds != null && _preselectedProjectIds.Contains(overview.Id),
+                    Project = project,
+                    Selected = project.Enabled && preselected.Contains(project.Id),
                 });
             }
         }
@@ -107,11 +76,7 @@ namespace ControlTower.Desktop
 
                 try
                 {
-                    var targetRoot = !string.IsNullOrWhiteSpace(row.Project.Locations.SshTarget)
-                        ? row.Project.Locations.SshTarget
-                        : row.Project.Locations.LocalPath;
-
-                    var plan = _transferService.PreparePush(_asset, _assetType, _libraryRoot, targetRoot);
+                    var plan = _transferService.PreparePush(_asset, _assetType, _libraryRoot, row.Project.Root);
 
                     // Multi-target push: only apply New files (safer default —
                     // never touch modified content across many projects in one go).
@@ -170,10 +135,10 @@ namespace ControlTower.Desktop
 
         private sealed class TargetRow : INotifyPropertyChanged
         {
-            public ProjectDefinition Project { get; init; }
-            public string DisplayName { get; init; } = string.Empty;
-            public string Detail { get; init; } = string.Empty;
-            public bool Enabled { get; init; }
+            public AssetProjectChoice Project { get; init; }
+            public string DisplayName => Project.DisplayName;
+            public string Detail => Project.Detail;
+            public bool Enabled => Project.Enabled;
 
             private bool _selected;
             public bool Selected

@@ -11,6 +11,15 @@ namespace ControlTower.Tests;
 
 public class ProjectCreationServiceTests
 {
+    [Theory]
+    [InlineData(" existing.id ", "A renamed project", "existing.id")]
+    [InlineData("", "  ...A__B - 234! ", "a-b-234")]
+    [InlineData("", "!!!", "project")]
+    public void ProjectId_PreservesExistingOrDerivesStableAsciiName(string id, string name, string expected)
+    {
+        Assert.Equal(expected, ProjectIdentity.Resolve(id, name));
+    }
+
     [Fact]
     public void CreateProject_NullRequest_Fails()
     {

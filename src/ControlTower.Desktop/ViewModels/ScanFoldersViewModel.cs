@@ -4,7 +4,6 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
@@ -20,7 +19,7 @@ namespace ControlTower.Desktop.ViewModels
     /// </summary>
     public sealed class ScanFoldersViewModel : ObservableObject
     {
-        private const int MaxRoots = 4;
+        private static readonly ScanOptions Options = new();
 
         private readonly IRepoScanService _scanService;
         private readonly IProjectRegistrationService _registrationService;
@@ -68,6 +67,7 @@ namespace ControlTower.Desktop.ViewModels
             Rows.CollectionChanged += (_, __) =>
             {
                 OnPropertyChanged(nameof(HasRows));
+                OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(HasNoRows));
                 OnPropertyChanged(nameof(CanRegister));
             };
@@ -86,16 +86,10 @@ namespace ControlTower.Desktop.ViewModels
             get => _isScanning;
             private set
             {
-                _isScanning = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(IsBusy));
-                OnPropertyChanged(nameof(CanScan));
+                if (!Set(ref _isScanning, value)) return;
+                NotifyBusyChanged();
                 OnPropertyChanged(nameof(CanCancel));
-                OnPropertyChanged(nameof(CanClose));
-                OnPropertyChanged(nameof(CanRegister));
                 OnPropertyChanged(nameof(HasNoRows));
-                OnPropertyChanged(nameof(CanAddRoot));
-                OnPropertyChanged(nameof(CanRemoveRoot));
             }
         }
 
@@ -103,20 +97,24 @@ namespace ControlTower.Desktop.ViewModels
         public bool IsRegistering
         {
             get => _isRegistering;
-            private set
-            {
-                _isRegistering = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(IsBusy));
-                OnPropertyChanged(nameof(CanScan));
-                OnPropertyChanged(nameof(CanClose));
-                OnPropertyChanged(nameof(CanRegister));
-            }
+            private set { if (Set(ref _isRegistering, value)) NotifyBusyChanged(); }
+        }
+
+        private void NotifyBusyChanged()
+        {
+            OnPropertyChanged(nameof(IsBusy));
+            OnPropertyChanged(nameof(CanScan));
+            OnPropertyChanged(nameof(CanClose));
+            OnPropertyChanged(nameof(CanRegister));
+            OnPropertyChanged(nameof(CanAddRoot));
+            OnPropertyChanged(nameof(CanRemoveRoot));
+            OnPropertyChanged(nameof(CanSelect));
         }
 
         public bool IsBusy => IsScanning || IsRegistering;
 
-        public bool CanAddRoot => !IsBusy && Roots.Count < MaxRoots;
+        public bool CanSelect => !IsBusy && HasRows;
+        public bool CanAddRoot => !IsBusy && Roots.Count < Options.MaxRoots;
         public bool CanRemoveRoot => !IsBusy && Roots.Count > 0;
         public bool CanScan => !IsBusy && Roots.Count > 0;
         public bool CanCancel => IsScanning;
@@ -140,7 +138,7 @@ namespace ControlTower.Desktop.ViewModels
         public void AddRoot(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return;
-            if (Roots.Count >= MaxRoots) return;
+            if (!CanAddRoot) return;
             var trimmed = path.Trim();
             // De-dup the root list itself — adding the same folder twice
             // just confuses the scan.
@@ -156,7 +154,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public void RemoveRoot(ScanFolderRootViewModel root)
         {
-            if (root == null) return;
+            if (!CanRemoveRoot || root == null) return;
             Roots.Remove(root);
         }
 
@@ -164,17 +162,19 @@ namespace ControlTower.Desktop.ViewModels
         {
             if (IsBusy || Roots.Count == 0) return;
 
+            using var scan = new CancellationTokenSource();
+            _scanCts = scan;
             IsScanning = true;
             StatusText = string.Empty;
             ProgressText = "Starting scan…";
             // Clear stale rows on rescan.
+            foreach (var row in Rows) row.PropertyChanged -= OnRowPropertyChanged;
             Rows.Clear();
-            _scanCts = new CancellationTokenSource();
 
             var rootPaths = Roots.Select(r => r.Path).ToList();
-            var options = new ScanOptions();
-            var progress = new DispatcherProgress<ScanProgressUpdate>(u =>
+            var progress = new Progress<ScanProgressUpdate>(u =>
             {
+                if (_scanCts != scan || scan.IsCancellationRequested) return;
                 ProgressText = "Scanning " + u.RootPath + " — walked " + u.FoldersWalked
                     + " folders, found " + u.ReposFound + " repos."
                     + (string.IsNullOrEmpty(u.CurrentPath) ? string.Empty : "  At: " + u.CurrentPath);
@@ -184,26 +184,17 @@ namespace ControlTower.Desktop.ViewModels
             {
                 AppLogger.Info("ScanFolders", $"Scan starting for {rootPaths.Count} root(s).");
                 ScanResult result = await Task.Run(
-                    () => _scanService.ScanAsync(rootPaths, options, progress, _scanCts.Token),
-                    _scanCts.Token).ConfigureAwait(true);
+                    () => _scanService.ScanAsync(rootPaths, Options, progress, scan.Token),
+                    scan.Token).ConfigureAwait(true);
+                scan.Token.ThrowIfCancellationRequested();
 
                 foreach (var candidate in result.Candidates)
                 {
                     var row = ScanRowViewModel.FromCandidate(candidate);
+                    row.IsSelected = row.IsSelectable && candidate.Kind == RepoKind.WorkingTree
+                        && candidate.RemoteState == RemoteState.HasOrigin;
                     row.PropertyChanged += OnRowPropertyChanged;
                     Rows.Add(row);
-                }
-
-                // Pre-select rows likely to be useful: clean working tree with
-                // a non-credential origin, not a duplicate.
-                foreach (var row in Rows)
-                {
-                    if (row.Candidate.Kind == RepoKind.WorkingTree
-                        && row.Candidate.RemoteState == RemoteState.HasOrigin
-                        && row.Candidate.DuplicateKind == DuplicateKind.None)
-                    {
-                        row.IsSelected = true;
-                    }
                 }
 
                 ProgressText = "Scan complete: walked " + result.TotalFoldersWalked
@@ -225,28 +216,21 @@ namespace ControlTower.Desktop.ViewModels
             }
             finally
             {
-                IsScanning = false;
-                _scanCts?.Dispose();
                 _scanCts = null;
-                OnPropertyChanged(nameof(CanRegister));
+                IsScanning = false;
             }
         }
 
         public void CancelScan()
         {
-            try
-            {
-                _scanCts?.Cancel();
-                ProgressText = "Cancelling…";
-            }
-            catch
-            {
-                // ignore
-            }
+            if (_scanCts == null) return;
+            ProgressText = "Cancelling…";
+            _scanCts.Cancel();
         }
 
         public void SelectAllSelectable()
         {
+            if (!CanSelect) return;
             foreach (var row in Rows.Where(r => r.IsSelectable))
             {
                 row.IsSelected = true;
@@ -256,6 +240,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public void SelectNone()
         {
+            if (!CanSelect) return;
             foreach (var row in Rows)
             {
                 row.IsSelected = false;
@@ -286,97 +271,28 @@ namespace ControlTower.Desktop.ViewModels
                 foreach (var row in selected)
                 {
                     row.MarkPending();
-                    var c = row.Candidate;
-                    var request = new ProjectRegistrationRequest
-                    {
-                        ProjectId = c.SuggestedSlug,
-                        DisplayName = c.FolderName,
-                        LocalPath = c.FolderPath,
-                        LifecycleState = "active",
-                        RemoteUrl = c.DisplayOriginUrl,
-                        AllowOverwrite = false
-                    };
-
-                    // Populate the host-specific launch URLs for the standard
-                    // hosts so the launch buttons "just work" after register.
-                    if (!string.IsNullOrEmpty(c.DisplayOriginUrl))
-                    {
-                        var identity = c.DedupeIdentity ?? string.Empty;
-                        if (identity.StartsWith("github.com/", StringComparison.OrdinalIgnoreCase))
-                        {
-                            request.GitHubUrl = c.DisplayOriginUrl;
-                        }
-                        else if (identity.StartsWith("dev.azure.com/", StringComparison.OrdinalIgnoreCase)
-                                 || identity.IndexOf(".visualstudio.com/", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            request.AdoUrl = c.DisplayOriginUrl;
-                        }
-                    }
-
+                    var candidate = row.Candidate;
                     try
                     {
-                        var result = await Task.Run(() => _registrationService.RegisterProject(request))
-                            .ConfigureAwait(true);
-                        if (result.Success)
-                        {
-                            succeeded++;
-                            PortfolioMutated = true;
-
-                            var detail = result.Message;
-                            if (_profileManager != null &&
-                                _activeProfile != null &&
-                                !_activeProfile.IsSynthetic)
-                            {
-                                try
-                                {
-                                    if (_profileManager.AppendProjectToActive(
-                                        _activeProfile,
-                                        result.ProjectId))
-                                    {
-                                        ProfileStateMutated = true;
-                                    }
-                                }
-                                catch (Exception profileException)
-                                {
-                                    profileFailures++;
-                                    var fallbackDetail = string.Empty;
-                                    try
-                                    {
-                                        _profileManager.SelectSyntheticFallback();
-                                        ProfileStateMutated = true;
-                                        fallbackDetail = " All projects will be shown after this dialog closes.";
-                                    }
-                                    catch (Exception fallbackException)
-                                    {
-                                        fallbackDetail =
-                                            " The project remains in the canonical portfolio and can be added through Manage profiles. " +
-                                            "The All projects fallback also failed: " +
-                                            fallbackException.Message;
-                                    }
-
-                                    detail += " Profile membership could not be saved: " +
-                                        profileException.Message + fallbackDetail;
-                                    AppLogger.Warn(
-                                        "ScanFolders",
-                                        "Registered '" + result.ProjectId +
-                                        "' but profile membership failed: " +
-                                        profileException.Message);
-                                }
-                            }
-
-                            row.MarkRegistered(detail);
-                        }
-                        else
+                        var (result, membership) = await Task.Run(() => Register(candidate));
+                        if (!result.Success)
                         {
                             row.MarkFailed(result.Message);
                             failed++;
+                            continue;
                         }
+
+                        succeeded++;
+                        PortfolioMutated = true;
+                        if (membership?.Changed == true) ProfileStateMutated = true;
+                        if (membership?.MembershipError != null) profileFailures++;
+                        row.MarkRegistered(RegistrationDetail(result, membership));
                     }
                     catch (Exception ex)
                     {
                         row.MarkFailed(ex.Message);
                         failed++;
-                        AppLogger.Error("ScanFolders", "Registration threw for '" + c.SuggestedSlug + "': " + ex.Message);
+                        AppLogger.Error("ScanFolders", "Registration threw for '" + candidate.SuggestedSlug + "': " + ex.Message);
                     }
                 }
 
@@ -395,8 +311,28 @@ namespace ControlTower.Desktop.ViewModels
             finally
             {
                 IsRegistering = false;
-                OnPropertyChanged(nameof(CanRegister));
             }
+        }
+
+        private (ProjectRegistrationResult, ProfileMembershipUpdate) Register(ScanCandidate candidate)
+        {
+            var result = _registrationService.RegisterProject(candidate.CreateRegistrationRequest());
+            var membership = result.Success && _activeProfile != null
+                ? _profileManager?.IncludeRegisteredProject(_activeProfile, result.ProjectId)
+                : null;
+            return (result, membership);
+        }
+
+        private static string RegistrationDetail(ProjectRegistrationResult result, ProfileMembershipUpdate membership)
+        {
+            if (membership?.MembershipError == null) return result.Message;
+
+            AppLogger.Warn("ScanFolders", "Registered '" + result.ProjectId + "' but profile membership failed.");
+            var fallback = membership.FallbackError == null
+                ? " All projects will be shown after this dialog closes."
+                : " The project remains in the canonical portfolio and can be added through Manage profiles. " +
+                  "The All projects fallback also failed: " + membership.FallbackError;
+            return result.Message + " Profile membership could not be saved: " + membership.MembershipError + fallback;
         }
 
         private void OnRowPropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -413,27 +349,6 @@ namespace ControlTower.Desktop.ViewModels
             int duplicates = Rows.Count - newRows;
             int issues = result.Issues?.Count ?? 0;
             StatusText = newRows + " new, " + duplicates + " duplicates, " + issues + " issues.";
-        }
-
-        /// <summary>
-        /// IProgress&lt;T&gt; that marshals reports onto the UI dispatcher
-        /// captured at construction time.
-        /// </summary>
-        private sealed class DispatcherProgress<T> : IProgress<T>
-        {
-            private readonly System.Windows.Threading.Dispatcher _dispatcher;
-            private readonly Action<T> _onReport;
-            public DispatcherProgress(Action<T> onReport)
-            {
-                _onReport = onReport;
-                _dispatcher = Application.Current?.Dispatcher
-                    ?? System.Windows.Threading.Dispatcher.CurrentDispatcher;
-            }
-            public void Report(T value)
-            {
-                if (_dispatcher.CheckAccess()) _onReport(value);
-                else _dispatcher.BeginInvoke(_onReport, value);
-            }
         }
     }
 
@@ -475,17 +390,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public bool IsDuplicate => Candidate.DuplicateKind != DuplicateKind.None;
 
-        public bool IsSelectable
-        {
-            get
-            {
-                if (_outcome == RegistrationOutcomeKind.Succeeded) return false;
-                if (Candidate.DuplicateKind != DuplicateKind.None) return false;
-                if (Candidate.RemoteState == RemoteState.OriginHasCredentials) return false;
-                if (Candidate.Kind == RepoKind.Other) return false;
-                return true;
-            }
-        }
+        public bool IsSelectable => _outcome != RegistrationOutcomeKind.Succeeded && Candidate.CanRegister;
 
         private bool _isSelected;
         public bool IsSelected
@@ -531,6 +436,7 @@ namespace ControlTower.Desktop.ViewModels
         public void MarkRegistered(string message)
         {
             _outcome = RegistrationOutcomeKind.Succeeded;
+            IsSelected = false;
             OutcomeMessage = string.IsNullOrWhiteSpace(message) ? "Registered." : "Registered: " + message;
             OnPropertyChanged(nameof(IsSelectable));
         }

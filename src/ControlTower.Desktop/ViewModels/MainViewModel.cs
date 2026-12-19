@@ -6,7 +6,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
+using ControlTower.Core.Composition;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
@@ -21,7 +21,7 @@ namespace ControlTower.Desktop.ViewModels
         private readonly IShellLauncher _shellLauncher;
         private readonly IUpdateService _updateService;
         private readonly UpdateOptions _updateOptions;
-        private readonly IList<ProjectOverview> _allProjects;
+        private readonly List<ProjectOverview> _allProjects;
         private ProjectOverview _selectedProject;
         private string _statusMessage;
         private bool _isBusy;
@@ -38,6 +38,7 @@ namespace ControlTower.Desktop.ViewModels
         // still looking at that same project (otherwise a slow SSH refresh from
         // a previous click could clobber a newer selection).
         private int _refreshGeneration;
+        private readonly Dictionary<string, CancellationTokenSource> _projectScans = new(StringComparer.OrdinalIgnoreCase);
 
         // Latches true the first time the user invokes "Open Code RunAs Admin"
         // in this app session. Windows / VS Code will refuse a subsequent
@@ -103,7 +104,7 @@ namespace ControlTower.Desktop.ViewModels
             _statusMessage = "Loading...";
             AppVersion = ResolveAppVersion();
 
-            RefreshCommand = new DelegateCommand(RefreshSelected);
+            RefreshCommand = new DelegateCommand(() => { _ = RefreshSelectedAsync(); });
             RefreshAllCommand = new DelegateCommand(() => { _ = SeedLocalStatesAsync(); });
             OpenCodeForCommand = new DelegateCommand<ProjectOverview>(p => Launch(p, LaunchTargetKind.Code), p => RowHasLocal(p) || RowHasSsh(p));
             OpenRemoteForCommand = new DelegateCommand<ProjectOverview>(p => Launch(p, LaunchTargetKind.RemoteCode), RowHasSsh);
@@ -262,6 +263,8 @@ namespace ControlTower.Desktop.ViewModels
                     return;
                 }
 
+                if (!string.Equals(_selectedProject?.Id, value?.Id, StringComparison.OrdinalIgnoreCase))
+                    _refreshGeneration++;
                 _selectedProject = value;
                 OnPropertyChanged();
                 OnPropertyChanged("CanOpenCode");
@@ -1231,6 +1234,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public void Load()
         {
+            CancelBackgroundWork();
             ClearStaleArchiveSyncBlockSignal();
             _allProjects.Clear();
             var items = _service.LoadPortfolio();
@@ -1258,6 +1262,7 @@ namespace ControlTower.Desktop.ViewModels
         /// </summary>
         public async Task LoadAsync()
         {
+            CancelBackgroundWork();
             ClearStaleArchiveSyncBlockSignal();
             IsBusy = true;
             StatusMessage = "Loading portfolio...";
@@ -1459,7 +1464,6 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        private CancellationTokenSource _seedCts;
         private RepoState? _stateFilter;
         private readonly GroupCollapseStore _groupCollapse = new GroupCollapseStore();
         private HashSet<string> _collapsedGroups;
@@ -1490,14 +1494,6 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        // Ungrouped sorts last; everything else alphabetical.
-        private static string GroupSortKey(string group)
-        {
-            return string.Equals(group, "Ungrouped", StringComparison.OrdinalIgnoreCase)
-                ? "\uFFFFUngrouped"
-                : (group ?? string.Empty);
-        }
-
         public bool IsGroupCollapsed(string group)
         {
             _collapsedGroups ??= _groupCollapse.Read();
@@ -1519,51 +1515,55 @@ namespace ControlTower.Desktop.ViewModels
         /// progressively and is cancelled on app exit. SSH/hosted repos stay
         /// strictly on-demand so startup never depends on network reach.
         /// </summary>
-        public async Task SeedLocalStatesAsync()
-        {
-            _seedCts?.Cancel();
-            var cts = new CancellationTokenSource();
-            _seedCts = cts;
-            var ct = cts.Token;
+        public Task SeedLocalStatesAsync() => RefreshLocalProjectsAsync(_allProjects.Where(RowHasLocal));
 
-            var targets = _allProjects
-                .Where(p => !string.IsNullOrWhiteSpace(p.LocalPath) &&
-                            !string.Equals(p.LocalPath, "Not available", StringComparison.OrdinalIgnoreCase))
-                .Select(ToProjectRef)
+        private CancellationToken BeginScan(string projectId)
+        {
+            if (_projectScans.Remove(projectId, out var previous))
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+
+            var scan = new CancellationTokenSource();
+            _projectScans.Add(projectId, scan);
+            return scan.Token;
+        }
+
+        private async Task RefreshLocalProjectsAsync(IEnumerable<ProjectOverview> projects, bool reportSelection = false)
+        {
+            // Reserve the whole batch on the dispatcher. A later manual refresh also
+            // supersedes a queued scan, without cancelling work for other projects.
+            var targets = projects
+                .Select(p => (Project: ToProjectRef(p), Token: BeginScan(p.Id)))
                 .ToList();
 
-            foreach (var projectRef in targets)
+            var generation = _refreshGeneration;
+            foreach (var (projectRef, token) in targets)
             {
-                if (ct.IsCancellationRequested)
-                {
-                    return;
-                }
+                if (token.IsCancellationRequested) continue;
 
                 ProjectOverview refreshed;
                 try
                 {
-                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly), ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
+                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly, token), token);
                 }
                 catch
                 {
-                    // One repo failing to scan must not abort the whole seed.
+                    // A cancelled or failed project must not abort the rest of the batch.
                     continue;
                 }
 
-                if (ct.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                if (refreshed != null)
+                if (!token.IsCancellationRequested && refreshed != null)
                 {
                     ApplySeededProject(refreshed);
                 }
             }
+
+            if (targets.Count > 0 && targets.All(t => t.Token.IsCancellationRequested)) return;
+            if (reportSelection && generation == _refreshGeneration)
+                StatusMessage = "Refreshed " + targets.Count + " selected project" +
+                    (targets.Count == 1 ? string.Empty : "s") + " (local).";
 
             RememberScannedOrigins();
             _lastScanText = "last scan " + DateTime.Now.ToString("HH:mm");
@@ -1601,7 +1601,11 @@ namespace ControlTower.Desktop.ViewModels
                 return;
             }
 
-            var state = ArchiveStateStore.Load(project.Id);
+            ApplyArchiveStatus(project, ArchiveStateStore.Load(project.Id));
+        }
+
+        private void ApplyArchiveStatus(ProjectOverview project, ArchiveRepoState state)
+        {
             var isCurrentArchiveRoot = IsCurrentArchiveRoot(project, state);
             project.ArchiveStatus = isCurrentArchiveRoot
                 ? DescribeArchiveStatus(state)
@@ -1906,7 +1910,6 @@ namespace ControlTower.Desktop.ViewModels
 
             ArchiveSyncActive = true;
             var succeeded = 0;
-            var failed = 0;
             var noCurrentRelease = 0;
             var upstreamUnavailable = 0;
             var failures = new List<ArchiveSyncFailureDetail>();
@@ -1916,116 +1919,25 @@ namespace ControlTower.Desktop.ViewModels
                 for (var i = 0; i < targets.Count; i++)
                 {
                     var project = targets[i];
-                    ArchiveSyncProgressPercent = targets.Count == 0 ? 0 : (i * 100.0) / targets.Count;
+                    ArchiveSyncProgressPercent = (i * 100.0) / targets.Count;
                     ArchiveSyncStatusText = $"Archiving {i + 1}/{targets.Count} \u2014 {project.DisplayName ?? project.Id}";
-
-                    var progress = new Progress<string>(message =>
+                    var outcome = await SyncArchiveTargetAsync(project, safetyRequest);
+                    if (outcome.Failure != null)
                     {
-                        ArchiveSyncStatusText = $"{project.DisplayName ?? project.Id}: {message}";
-                    });
-
-                    var request = new ArchiveSyncRequest(
-                        project.Id,
-                        project.RemoteUrl,
-                        ArchiveStorageRootPath,
-                        workingSourceInventory);
-
-                    string failureReason = null;
-                    // True only for the "succeeded but incomplete release"
-                    // branch below, where the reloaded state is this very
-                    // attempt's fresh result — never for a Failed result or a
-                    // thrown exception, where the engine may not have
-                    // persisted anything for this attempt at all.
-                    var failureReasonConfirmedCurrent = false;
-
-                    try
-                    {
-                        var result = await ArchiveSyncService.SyncAsync(request, progress, CancellationToken.None);
-                        if (result.Status == ArchiveSyncStatus.UpstreamUnavailable)
-                        {
-                            upstreamUnavailable++;
-                            failed++;
-                            failureReason = string.IsNullOrWhiteSpace(result.Message)
-                                ? "The upstream remote is unavailable."
-                                : result.Message;
-                            failures.Add(new ArchiveSyncFailureDetail(
-                                project.Id,
-                                project.DisplayName ?? project.Id,
-                                failureReason));
-                            AppLogger.Warn(
-                                "Archive",
-                                "Upstream unavailable for '" + (project.DisplayName ?? project.Id) +
-                                "' (" + project.Id + "): " + failureReason);
-                        }
-                        else if (result.Status == ArchiveSyncStatus.Succeeded)
-                        {
-                            var state = ArchiveStateStore?.Load(project.Id);
-                            if (IsCurrentArchiveRoot(project, state) &&
-                                state.ReleaseStatus == ArchiveReleaseStatus.Captured &&
-                                HasCompleteReleaseCapture(state))
-                            {
-                                succeeded++;
-                            }
-                            else if (IsCurrentArchiveRoot(project, state) &&
-                                     state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease)
-                            {
-                                noCurrentRelease++;
-                            }
-                            else
-                            {
-                                failed++;
-                                failureReason = "Archive source synced, but the current release is not completely archived.";
-                                failureReasonConfirmedCurrent = true;
-                                failures.Add(new ArchiveSyncFailureDetail(
-                                    project.Id,
-                                    project.DisplayName ?? project.Id,
-                                    failureReason));
-                                AppLogger.Warn(
-                                    "Archive",
-                                    "Sync completed without a complete release archive for '" +
-                                    (project.DisplayName ?? project.Id) + "' (" + project.Id + ").");
-                            }
-                        }
-                        else
-                        {
-                            failed++;
-                            failureReason = string.IsNullOrWhiteSpace(result.Message)
-                                ? "Archive sync failed for an unspecified reason."
-                                : result.Message;
-                            failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, failureReason));
-                            AppLogger.Warn(
-                                "Archive",
-                                "Sync failed for '" + (project.DisplayName ?? project.Id) + "' (" + project.Id + "): " + failureReason);
-                        }
+                        if (outcome.UpstreamUnavailable) upstreamUnavailable++;
+                        failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, outcome.Failure));
+                        AppLogger.Warn("Archive", "Sync failed for '" + project.Id + "': " + outcome.Failure);
                     }
-                    catch (Exception ex)
+                    else if (outcome.NoCurrentRelease)
                     {
-                        // One repo failing to archive must not abort the rest of the pass,
-                        // but the cause must not be swallowed either.
-                        failed++;
-                        failureReason = ex.Message;
-                        failures.Add(new ArchiveSyncFailureDetail(project.Id, project.DisplayName ?? project.Id, failureReason));
-                        AppLogger.Error(
-                            "Archive",
-                            "Sync threw for '" + (project.DisplayName ?? project.Id) + "' (" + project.Id + ")",
-                            ex);
+                        noCurrentRelease++;
                     }
-                    finally
+                    else
                     {
-                        // A failure this pass must win over whatever the state
-                        // store still has on file (often nothing yet, if the
-                        // engine never got to persist) — the row must show
-                        // *this* run's actionable reason, not a stale/blank
-                        // store-derived "Needs sync".
-                        if (failureReason != null)
-                        {
-                            ApplyFailedSyncResult(project, failureReason, failureReasonConfirmedCurrent);
-                        }
-                        else
-                        {
-                            ApplySeededProject(project);
-                        }
+                        succeeded++;
                     }
+                    RefreshProjectRowDisplay(project);
+                    RebuildTally();
                 }
             }
             finally
@@ -2035,24 +1947,90 @@ namespace ControlTower.Desktop.ViewModels
                     succeeded,
                     noCurrentRelease,
                     upstreamUnavailable,
-                    failed,
                     failures);
                 ArchiveSyncActive = false;
                 SetArchiveSyncOutcome(ArchiveSyncOutcome.Completed(
                     succeeded + noCurrentRelease,
-                    failed,
+                    failures.Count,
                     failures,
                     ArchiveSyncStatusText));
             }
+        }
+
+        private sealed record ArchiveTargetOutcome(string Failure = null, bool UpstreamUnavailable = false,
+            bool NoCurrentRelease = false);
+
+        private async Task<ArchiveTargetOutcome> SyncArchiveTargetAsync(
+            ProjectOverview project, ArchiveSyncSafetyRequest batch)
+        {
+            var active = true;
+            var progress = new Progress<string>(message =>
+            {
+                if (active) ArchiveSyncStatusText = $"{project.DisplayName ?? project.Id}: {message}";
+            });
+            var request = new ArchiveSyncRequest(project.Id, project.RemoteUrl,
+                batch.ArchiveStorageRoot, batch.WorkingSourceInventory);
+            ArchiveSyncResult result;
+            try
+            {
+                result = await ArchiveSyncService.SyncAsync(request, progress, CancellationToken.None)
+                    ?? new ArchiveSyncResult(project.Id, ArchiveSyncStatus.Failed, "Archive sync returned no result.", null);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Archive", "Sync threw for '" + project.Id + "'", ex);
+                result = new ArchiveSyncResult(project.Id, ArchiveSyncStatus.Failed, ex.Message, null);
+            }
+            finally
+            {
+                // A queued progress callback must not replace the next project's status or the final summary.
+                active = false;
+            }
+
+            ArchiveRepoState state = null;
+            try
+            {
+                state = ArchiveStateStore?.Load(project.Id);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Archive", "Could not read archive state for '" + project.Id + "'", ex);
+                if (result.Status == ArchiveSyncStatus.Succeeded)
+                    result = result with { Status = ArchiveSyncStatus.Failed, Message = "Could not read archive state: " + ex.Message };
+            }
+
+            return ApplyArchiveResult(project, result, state);
+        }
+
+        private ArchiveTargetOutcome ApplyArchiveResult(ProjectOverview project, ArchiveSyncResult result,
+            ArchiveRepoState state)
+        {
+            var synced = result.Status == ArchiveSyncStatus.Succeeded;
+            var unavailable = result.Status == ArchiveSyncStatus.UpstreamUnavailable;
+            if (synced && IsCurrentArchiveRoot(project, state) &&
+                (state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease || HasCompleteReleaseCapture(state)))
+            {
+                ApplyArchiveStatus(project, state);
+                return new ArchiveTargetOutcome(NoCurrentRelease: state.ReleaseStatus == ArchiveReleaseStatus.NoCurrentRelease);
+            }
+
+            var reason = synced
+                ? "Archive source synced, but the current release is not completely archived."
+                : result.Message;
+            if (string.IsNullOrWhiteSpace(reason))
+                reason = unavailable ? "The upstream remote is unavailable." : "Archive sync failed for an unspecified reason.";
+
+            ApplyFailedSyncResult(project, state, reason, synced, unavailable);
+            return new ArchiveTargetOutcome(reason, unavailable);
         }
 
         private static string DescribeArchiveSyncCompletion(
             int releasesArchived,
             int noCurrentRelease,
             int upstreamUnavailable,
-            int failed,
             IReadOnlyList<ArchiveSyncFailureDetail> failures)
         {
+            var failed = failures.Count;
             var parts = new List<string>();
             if (releasesArchived > 0)
             {
@@ -2204,31 +2182,28 @@ namespace ControlTower.Desktop.ViewModels
         /// displayed in place of a current, different failure such as a
         /// source-sync error the store had no chance to save.
         /// </param>
-        private void ApplyFailedSyncResult(ProjectOverview project, string reason, bool reasonConfirmedCurrent)
+        private void ApplyFailedSyncResult(ProjectOverview project, ArchiveRepoState state, string reason,
+            bool reasonConfirmedCurrent, bool upstreamUnavailable)
         {
-            if (ArchiveStateStore != null)
+            if (IsCurrentArchiveRoot(project, state))
             {
-                var state = ArchiveStateStore.Load(project.Id);
-                if (IsCurrentArchiveRoot(project, state) &&
-                    (state.UpstreamStatus == ArchiveUpstreamStatus.Unavailable ||
-                     ((state.ReleaseStatus == ArchiveReleaseStatus.Incomplete ||
+                var matchesCurrentFailure = state.UpstreamStatus == ArchiveUpstreamStatus.Unavailable
+                    ? upstreamUnavailable
+                    : (state.ReleaseStatus == ArchiveReleaseStatus.Incomplete ||
                        state.ReleaseStatus == ArchiveReleaseStatus.Unsupported) &&
                       (reasonConfirmedCurrent ||
                        string.Equals(state.LastError, reason, StringComparison.Ordinal) ||
-                       string.Equals(state.LastReleaseError, reason, StringComparison.Ordinal)))))
+                       string.Equals(state.LastReleaseError, reason, StringComparison.Ordinal));
+                if (matchesCurrentFailure)
                 {
                     project.ArchiveStatus = DescribeArchiveStatus(state);
                     project.ArchiveStatusDetail = DescribeArchiveStatusDetail(project, state);
-                    RefreshProjectRowDisplay(project);
-                    RebuildTally();
                     return;
                 }
             }
 
             project.ArchiveStatus = "Error";
             project.ArchiveStatusDetail = reason;
-            RefreshProjectRowDisplay(project);
-            RebuildTally();
         }
 
         /// <summary>
@@ -2269,13 +2244,19 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        /// <summary>Cancels any in-flight background seed (called on app exit).</summary>
+        /// <summary>Discard pending scan results on portfolio reload, session change or exit.</summary>
         public void CancelBackgroundWork()
         {
-            _seedCts?.Cancel();
+            _refreshGeneration++;
+            foreach (var scan in _projectScans.Values)
+            {
+                scan.Cancel();
+                scan.Dispose();
+            }
+            _projectScans.Clear();
         }
 
-        private void RefreshSelected()
+        internal async Task RefreshSelectedAsync()
         {
             var projectRef = GetSelectedRef();
             if (projectRef == null)
@@ -2284,77 +2265,33 @@ namespace ControlTower.Desktop.ViewModels
                 return;
             }
 
-            // Soft cache: show whatever we already have for this project from
-            // the cheap initial scan immediately, then fetch fresh data on a
-            // background thread. The user clicks → sees the page with cached
-            // git/origin/branch instantly. The pane then quietly updates a
-            // moment later when the SSH/git scan completes.
-            var generation = Interlocked.Increment(ref _refreshGeneration);
-            var projectId = projectRef.Id;
-
-            StatusMessage = "Refreshing " + projectId + "...";
-
-            var dispatcher = Application.Current?.Dispatcher;
-            Task.Run(() =>
+            var generation = ++_refreshGeneration;
+            var token = BeginScan(projectRef.Id);
+            StatusMessage = "Refreshing " + projectRef.Id + "...";
+            try
             {
-                try
+                var refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.FullExplicit, token), token);
+                if (generation != _refreshGeneration || token.IsCancellationRequested) return;
+                if (!string.Equals(projectRef.Id, refreshed.Id, StringComparison.OrdinalIgnoreCase))
                 {
-                    var refreshed = _service.LoadProject(projectRef, true);
-
-                    void Apply()
-                    {
-                        // Drop stale results — user clicked another project after
-                        // we started, or hit Refresh again with a newer generation.
-                        if (generation != Volatile.Read(ref _refreshGeneration))
-                        {
-                            return;
-                        }
-
-                        var idx = -1;
-                        for (var i = 0; i < _allProjects.Count; i++)
-                        {
-                            if (string.Equals(_allProjects[i].Id, refreshed.Id, StringComparison.OrdinalIgnoreCase))
-                            {
-                                idx = i;
-                                break;
-                            }
-                        }
-                        if (idx >= 0)
-                        {
-                            _allProjects[idx] = refreshed;
-                        }
-                        // If not found, do NOT add — a refresh should always
-                        // find the tracked entry; adding would create a phantom.
-
-                        ApplyProjectView(refreshed.Id);
-
-                        StatusMessage = string.IsNullOrWhiteSpace(refreshed.StatusLine)
-                            ? "Ready"
-                            : refreshed.StatusLine;
-                    }
-
-                    if (dispatcher != null && !dispatcher.CheckAccess())
-                    {
-                        dispatcher.Invoke(Apply);
-                    }
-                    else
-                    {
-                        Apply();
-                    }
+                    StatusMessage = "Refresh failed: project identity changed. Reload the portfolio.";
+                    return;
                 }
-                catch (Exception ex)
-                {
-                    var msg = "Refresh failed: " + ex.Message;
-                    if (dispatcher != null && !dispatcher.CheckAccess())
-                    {
-                        dispatcher.Invoke(() => StatusMessage = msg);
-                    }
-                    else
-                    {
-                        StatusMessage = msg;
-                    }
-                }
-            });
+
+                var index = _allProjects.FindIndex(p => string.Equals(p.Id, refreshed.Id, StringComparison.OrdinalIgnoreCase));
+                if (index < 0) return;
+
+                ApplyArchiveStatus(refreshed);
+                _allProjects[index] = refreshed;
+                ApplyProjectView(refreshed.Id);
+                if (ReferenceEquals(SelectedProject, refreshed))
+                    StatusMessage = string.IsNullOrWhiteSpace(refreshed.StatusLine) ? "Ready" : refreshed.StatusLine;
+            }
+            catch (Exception ex)
+            {
+                if (generation == _refreshGeneration && !token.IsCancellationRequested)
+                    StatusMessage = "Refresh failed: " + ex.Message;
+            }
         }
 
         private void OpenCode()
@@ -2541,57 +2478,7 @@ namespace ControlTower.Desktop.ViewModels
 
         private void ApplyProjectView(string preferredProjectId)
         {
-            var items = _allProjects.ToList();
-
-            if (!string.IsNullOrWhiteSpace(SearchText))
-            {
-                var search = SearchText.Trim().ToLowerInvariant();
-                items = items.Where(project =>
-                        (!string.IsNullOrWhiteSpace(project.DisplayName) && project.DisplayName.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.RepoLocation) && project.RepoLocation.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.LocalPath) && project.LocalPath.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.Branch) && project.Branch.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.Summary) && project.Summary.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.WorkspaceMode) && project.WorkspaceMode.ToLowerInvariant().Contains(search)) ||
-                        (!string.IsNullOrWhiteSpace(project.RiskSummary) && project.RiskSummary.ToLowerInvariant().Contains(search)))
-                    .ToList();
-            }
-
-            if (_stateFilter.HasValue)
-            {
-                items = items.Where(project => project.RepoState == _stateFilter.Value).ToList();
-            }
-
-            if (ShowAttentionOnly)
-            {
-                items = items.Where(NeedsAttention).ToList();
-            }
-
-            if (string.Equals(SelectedSortMode, ProjectSortModes.Name))
-            {
-                items = items.OrderBy(project => project.DisplayName).ToList();
-            }
-            else if (string.Equals(SelectedSortMode, ProjectSortModes.RecentActivity))
-            {
-                items = items
-                    .OrderBy(project => RankActivity(project.ActivitySummary))
-                    .ThenBy(project => RankRisk(project.RiskSummary))
-                    .ThenBy(project => project.DisplayName)
-                    .ToList();
-            }
-            else
-            {
-                items = items
-                    .OrderBy(project => RankRisk(project.RiskSummary))
-                    .ThenBy(project => RankActivity(project.ActivitySummary))
-                    .ThenBy(project => project.DisplayName)
-                    .ToList();
-            }
-
-            // Group folders: keep groups contiguous + ordered (Ungrouped last),
-            // preserving the within-group sort above. OrderBy is stable.
-            items = items.OrderBy(project => GroupSortKey(project.Group)).ToList();
-
+            var items = ProjectViewPolicy.Apply(_allProjects, SearchText, _stateFilter, ShowAttentionOnly, SelectedSortMode);
             var selectedId = !string.IsNullOrWhiteSpace(preferredProjectId)
                 ? preferredProjectId
                 : (SelectedProject == null ? string.Empty : SelectedProject.Id);
@@ -2706,16 +2593,14 @@ namespace ControlTower.Desktop.ViewModels
         /// </summary>
         public async Task RefreshSelectedManyAsync()
         {
-            var ids = _selectedIds.ToList();
-            if (ids.Count == 0)
+            if (_selectedIds.Count == 0)
             {
                 StatusMessage = "No projects selected.";
                 return;
             }
 
             var targets = _allProjects
-                .Where(p => ids.Contains(p.Id) && RowHasLocal(p))
-                .Select(ToProjectRef)
+                .Where(p => _selectedIds.Contains(p.Id) && RowHasLocal(p))
                 .ToList();
 
             if (targets.Count == 0)
@@ -2725,29 +2610,7 @@ namespace ControlTower.Desktop.ViewModels
             }
 
             StatusMessage = "Refreshing " + targets.Count + " selected (local)...";
-            foreach (var projectRef in targets)
-            {
-                ProjectOverview refreshed;
-                try
-                {
-                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly));
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (refreshed != null)
-                {
-                    ApplySeededProject(refreshed);
-                }
-            }
-
-            StatusMessage = "Refreshed " + targets.Count + " selected project" +
-                (targets.Count == 1 ? string.Empty : "s") + " (local).";
-            RememberScannedOrigins();
-            _lastScanText = "last scan " + DateTime.Now.ToString("HH:mm");
-            OnPropertyChanged("PortfolioSummaryLine");
+            await RefreshLocalProjectsAsync(targets, reportSelection: true);
         }
 
         // Display order for the portfolio tally: most-attention first.
@@ -2818,81 +2681,5 @@ namespace ControlTower.Desktop.ViewModels
                 default: return "Unknown";
             }
         }
-
-        private static bool NeedsAttention(ProjectOverview project)
-        {
-            var risk = project == null ? string.Empty : project.RiskSummary;
-            return !string.Equals(risk, "Healthy") &&
-                   !string.Equals(risk, "Local only") &&
-                   !string.Equals(risk, "Branch not published");
-        }
-
-        private static int RankRisk(string riskSummary)
-        {
-            if (string.IsNullOrWhiteSpace(riskSummary))
-            {
-                return 5;
-            }
-
-            var value = riskSummary.ToLowerInvariant();
-            if (value.Contains("unavailable"))
-            {
-                return 0;
-            }
-
-            if (value.Contains("needs attention"))
-            {
-                return 1;
-            }
-
-            if (value.Contains("stale"))
-            {
-                return 2;
-            }
-
-            if (value.Contains("local only"))
-            {
-                return 3;
-            }
-
-            if (value.Contains("branch not published"))
-            {
-                return 3;
-            }
-
-            if (value.Contains("healthy"))
-            {
-                return 4;
-            }
-
-            return 5;
-        }
-
-        private static int RankActivity(string activitySummary)
-        {
-            if (string.IsNullOrWhiteSpace(activitySummary))
-            {
-                return 5;
-            }
-
-            var value = activitySummary.ToLowerInvariant();
-            if (value.Contains("today"))
-            {
-                return 0;
-            }
-
-            if (value.Contains("updated "))
-            {
-                return 1;
-            }
-
-            if (value.Contains("stale"))
-            {
-                return 3;
-            }
-
-            return 2;
-        }
-
     }
 }

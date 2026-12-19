@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -19,9 +18,6 @@ namespace ControlTower.Desktop.ViewModels
     /// </summary>
     public sealed class RelocateProjectViewModel : ObservableObject
     {
-        private static readonly Regex SafeFolderRegex =
-            new Regex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", RegexOptions.Compiled);
-
         private readonly ProjectOverview _source;
         private readonly IReadOnlyList<RepoStore> _allStores;
         private readonly IRelocateProjectService _relocateService;
@@ -142,13 +138,19 @@ namespace ControlTower.Desktop.ViewModels
         public bool CopyIgnoredFiles
         {
             get => _copyIgnoredFiles;
-            set => Set(ref _copyIgnoredFiles, value);
+            set
+            {
+                if (Set(ref _copyIgnoredFiles, value)) ResetPreflightFlags();
+            }
         }
 
         public bool DeleteSourceAfterSuccess
         {
             get => _deleteSourceAfterSuccess;
-            set => Set(ref _deleteSourceAfterSuccess, value);
+            set
+            {
+                if (Set(ref _deleteSourceAfterSuccess, value)) ResetPreflightFlags();
+            }
         }
 
         public bool IsPreflighting
@@ -217,7 +219,7 @@ namespace ControlTower.Desktop.ViewModels
         }
 
         public bool CanPreflight => !IsPreflighting && !IsRelocating && _selectedTargetStore != null
-            && SafeFolderRegex.IsMatch((_targetFolder ?? string.Empty).Trim());
+            && ProjectIdentity.IsValidFolderName(_targetFolder.Trim());
         public bool CanRelocate => !IsPreflighting && !IsRelocating && _isPreflightGreen;
         public bool CanCancel => IsPreflighting || IsRelocating;
         public bool CanClose => !IsRelocating;
@@ -244,28 +246,25 @@ namespace ControlTower.Desktop.ViewModels
                 PreflightSummary = "Running preflight…";
 
                 var req = BuildRequest();
-                var result = await Task.Run(() => _relocateService.PreflightAsync(req, ct).GetAwaiter().GetResult(), ct);
+                var result = await Task.Run(() => _relocateService.PreflightAsync(req, ct), ct);
+                ct.ThrowIfCancellationRequested();
 
-                await _dispatcher.InvokeAsync(() =>
+                HasNeedsPush = result.NeedsPush;
+                if (result.OkToRelocate)
                 {
-                    HasNeedsPush = result.NeedsPush;
-                    if (result.OkToRelocate)
+                    IsPreflightGreen = true;
+                    IsPreflightYellow = result.Warnings.Count > 0;
+                    var summary = $"Preflight OK. {result.IgnoredFilesCount} ignored entries ({FormatBytes(result.IgnoredFilesBytes)}).";
+                    if (result.Warnings.Count > 0)
                     {
-                        IsPreflightGreen = true;
-                        IsPreflightYellow = result.Warnings.Count > 0;
-                        var summary = $"Preflight OK. {result.IgnoredFilesCount} ignored entries ({FormatBytes(result.IgnoredFilesBytes)}).";
-                        if (result.Warnings.Count > 0)
-                        {
-                            summary += " Warnings: " + string.Join("; ", result.Warnings);
-                        }
-                        PreflightSummary = summary;
+                        summary += " Warnings: " + string.Join("; ", result.Warnings);
                     }
-                    else
-                    {
-                        IsPreflightGreen = false;
-                        PreflightSummary = "Preflight blocked: " + string.Join(" | ", result.Issues);
-                    }
-                });
+                    PreflightSummary = summary;
+                }
+                else
+                {
+                    PreflightSummary = "Preflight blocked: " + string.Join(" | ", result.Issues);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -311,7 +310,7 @@ namespace ControlTower.Desktop.ViewModels
                 var progress = new Progress<RelocateStepUpdate>(u => MarshalStepUpdate(u));
 
                 var req = BuildRequest();
-                var result = await _relocateService.RelocateAsync(req, progress, ct);
+                var result = await Task.Run(() => _relocateService.RelocateAsync(req, progress, ct), ct);
 
                 if (result.Success)
                 {
@@ -350,9 +349,9 @@ namespace ControlTower.Desktop.ViewModels
                 var req = BuildRequest();
                 _cts?.Dispose();
                 _cts = new CancellationTokenSource();
-                var result = await Task.Run(
-                    () => _relocateService.PushSourceAsync(req, _cts.Token).GetAwaiter().GetResult(),
-                    _cts.Token);
+                var ct = _cts.Token;
+                var result = await Task.Run(() => _relocateService.PushSourceAsync(req, ct), ct);
+                ct.ThrowIfCancellationRequested();
                 if (result.State == RelocateStepState.Done)
                 {
                     PreflightSummary = "Push succeeded. Re-running preflight…";
@@ -360,17 +359,23 @@ namespace ControlTower.Desktop.ViewModels
                 else
                 {
                     PreflightSummary = "Push failed: " + result.Detail;
-                    IsPreflighting = false;
                     return;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                PreflightSummary = "Push cancelled.";
+                return;
             }
             catch (Exception ex)
             {
                 PreflightSummary = "Push error: " + ex.Message;
-                IsPreflighting = false;
                 return;
             }
-            IsPreflighting = false;
+            finally
+            {
+                IsPreflighting = false;
+            }
             await RunPreflightAsync();
         }
 
@@ -451,7 +456,7 @@ namespace ControlTower.Desktop.ViewModels
             var preview = store.IsSsh
                 ? $"{(string.IsNullOrEmpty(store.User) ? string.Empty : store.User + "@")}{store.Host}:{store.Root.TrimEnd('/', '\\')}\\{folder}"
                 : System.IO.Path.GetFullPath(System.IO.Path.Combine(store.Root, folder));
-            ResolvedTargetPathPreview = SafeFolderRegex.IsMatch(folder)
+            ResolvedTargetPathPreview = ProjectIdentity.IsValidFolderName(folder)
                 ? preview
                 : preview + "  (invalid folder name)";
             OnPropertyChanged(nameof(CanPreflight));
@@ -459,6 +464,7 @@ namespace ControlTower.Desktop.ViewModels
 
         private void ResetPreflightFlags()
         {
+            if (IsPreflighting) Cancel();
             if (_isPreflightGreen || _isPreflightYellow || HasNeedsPush)
             {
                 IsPreflightGreen = false;

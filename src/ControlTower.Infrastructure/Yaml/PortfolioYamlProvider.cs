@@ -36,7 +36,18 @@ namespace ControlTower.Infrastructure.Yaml
                 return portfolio;
             }
 
-            PortfolioYamlDto dto = null;
+            var dto = ReadDocument(portfolio);
+            if (dto == null) return portfolio;
+
+            ReadProjects(dto, portfolio);
+            ResolveLocalPaths(portfolio, Path.GetDirectoryName(_portfolioPath) ?? string.Empty);
+            Deduplicate(portfolio);
+            return portfolio;
+        }
+
+        private PortfolioYamlDto ReadDocument(PortfolioIndex portfolio)
+        {
+            PortfolioYamlDto dto;
             try
             {
                 var yaml = File.ReadAllText(_portfolioPath);
@@ -46,7 +57,7 @@ namespace ControlTower.Infrastructure.Yaml
                         IssueSeverity.Error,
                         "portfolio/yaml/empty",
                         "portfolio.yml exists but is empty."));
-                    return portfolio;
+                    return null;
                 }
 
                 var deserializer = new DeserializerBuilder()
@@ -65,7 +76,7 @@ namespace ControlTower.Infrastructure.Yaml
                     IssueSeverity.Error,
                     "portfolio/yaml/malformed",
                     "portfolio.yml contains malformed YAML: " + ex.Message));
-                return portfolio;
+                return null;
             }
 
             if (dto == null)
@@ -74,7 +85,7 @@ namespace ControlTower.Infrastructure.Yaml
                     IssueSeverity.Error,
                     "portfolio/yaml/structure",
                     "portfolio.yml does not contain a portfolio mapping."));
-                return portfolio;
+                return null;
             }
 
             if (!dto.SchemaVersion.HasValue)
@@ -92,13 +103,18 @@ namespace ControlTower.Infrastructure.Yaml
                     "portfolio.yml uses unsupported schema_version " + dto.SchemaVersion.Value + "."));
             }
 
+            return dto;
+        }
+
+        private void ReadProjects(PortfolioYamlDto dto, PortfolioIndex portfolio)
+        {
             if (dto.Projects == null)
             {
                 portfolio.Issues.Add(new ValidationIssue(
                     IssueSeverity.Error,
                     "portfolio/projects/missing",
                     "portfolio.yml must contain a projects list. Use projects: [] for an empty portfolio."));
-                return portfolio;
+                return;
             }
 
             for (var index = 0; index < dto.Projects.Count; index++)
@@ -159,13 +175,15 @@ namespace ControlTower.Infrastructure.Yaml
 
                 portfolio.Projects.Add(projectRef);
             }
+        }
 
-            var portfolioRoot = Path.GetDirectoryName(_portfolioPath);
+        private static void ResolveLocalPaths(PortfolioIndex portfolio, string portfolioRoot)
+        {
             foreach (var project in portfolio.Projects)
             {
                 if (string.IsNullOrWhiteSpace(project.Path) && !project.UsesStore)
                 {
-                    project.Path = portfolioRoot ?? string.Empty;
+                    project.Path = portfolioRoot;
                 }
 
                 if (!string.IsNullOrWhiteSpace(project.Path) &&
@@ -173,7 +191,7 @@ namespace ControlTower.Infrastructure.Yaml
                     !Path.IsPathRooted(project.Path))
                 {
                     project.Path = Path.GetFullPath(
-                        Path.Combine(portfolioRoot ?? string.Empty, project.Path));
+                        Path.Combine(portfolioRoot, project.Path));
                 }
 
                 if (string.IsNullOrWhiteSpace(project.Id) && !string.IsNullOrWhiteSpace(project.Path))
@@ -181,7 +199,10 @@ namespace ControlTower.Infrastructure.Yaml
                     project.Id = Path.GetFileName(project.Path);
                 }
             }
+        }
 
+        private static void Deduplicate(PortfolioIndex portfolio)
+        {
             var projectIdGroups = portfolio.Projects
                 .GroupBy(project => project.Id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -235,13 +256,13 @@ namespace ControlTower.Infrastructure.Yaml
             {
                 portfolio.Projects.Add(project);
             }
-
-            return portfolio;
         }
 
         public void SavePortfolio(PortfolioIndex portfolio)
         {
             if (portfolio == null) throw new ArgumentNullException(nameof(portfolio));
+            if (portfolio.LoadError != null)
+                throw new InvalidOperationException("Cannot save a portfolio that loaded with validation errors.");
 
             var ordered = portfolio.Projects
                 .Where(project => !string.IsNullOrWhiteSpace(project.Id))
@@ -281,11 +302,7 @@ namespace ControlTower.Infrastructure.Yaml
                 }
             }
 
-            // Atomic write: write to temp file then copy + delete.
-            var tempPath = _portfolioPath + ".tmp";
-            File.WriteAllLines(tempPath, lines.ToArray());
-            File.Copy(tempPath, _portfolioPath, true);
-            try { File.Delete(tempPath); } catch { }
+            AtomicYamlFile.Write(_portfolioPath, temp => File.WriteAllLines(temp, lines));
         }
 
         private static string EscapeSingleQuoted(string value)

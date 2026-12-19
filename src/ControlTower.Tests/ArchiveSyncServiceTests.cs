@@ -2195,6 +2195,52 @@ public class ArchiveSyncServiceTests
     }
 
     [Fact]
+    public async Task SyncAsync_UpstreamDisappearsDuringFetch_DiscardsItsReleaseAndKeepsNewForkClone()
+    {
+        var root = Directory.CreateTempSubdirectory("ct-fork-");
+        try
+        {
+            const string remote = "https://github.com/fork/project.git";
+            var upstream = new ArchiveUpstreamRepo("original", "project", "https://github.com/original/project.git", "main");
+            var git = new FakeGitProcessAdapter
+            {
+                Handler = (args, _) => args switch
+                {
+                    ["ls-remote", ..] => Ok(),
+                    ["remote", "get-url", "upstream"] => Ok(upstream.CloneUrl),
+                    ["fetch", "upstream", ..] => Fail(128, "fatal: repository not found"),
+                    ["rev-parse", "HEAD"] => Ok("forksha"),
+                    _ => throw new InvalidOperationException(string.Join(" ", args))
+                }
+            };
+            var clone = new FakeCloneService
+            {
+                OnClone = request => Directory.CreateDirectory(Path.Combine(request.DestinationPath, ".git"))
+            };
+            var releases = new FakeArchiveReleaseClient
+            {
+                UpstreamResult = upstream,
+                LatestReleaseResultsByUrl = { [upstream.CloneUrl] = new("v1", "original", "", null, []) }
+            };
+            var state = new FakeStateStore();
+            var service = new ArchiveSyncService(git, clone, state, releases);
+
+            var result = await service.SyncAsync(
+                new ArchiveSyncRequest("fork", remote, root.FullName, EmptyKnownSafeInventory()), null, CancellationToken.None);
+
+            Assert.Equal(ArchiveSyncStatus.Succeeded, result.Status);
+            Assert.Equal(new[] { remote, upstream.CloneUrl }, releases.LatestReleaseUrls);
+            Assert.Empty(releases.Downloads);
+            Assert.NotNull(state.LastSaved);
+            Assert.Equal("forksha", state.LastSaved.LastSyncedCommitSha);
+            Assert.Empty(state.LastSaved.UpstreamFullName);
+            Assert.Equal(ArchiveReleaseStatus.NoCurrentRelease, state.LastSaved.ReleaseStatus);
+            Assert.Contains("configured fork", state.LastSaved.SourceSelectionNote);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task SyncAsync_ForkRemote_UpstreamFetchTimedOutWithRepositoryNotFoundText_FailsWithoutFallback()
     {
         var root = Path.Combine(
@@ -2534,8 +2580,10 @@ public class ArchiveSyncServiceTests
         }
     }
 
-    [Fact]
-    public async Task SyncAsync_ForkRemote_UpstreamLookupCancellation_PropagatesAndStopsWithoutFallback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SyncAsync_ForkRemote_UpstreamLookupCancellation_PropagatesAndStopsWithoutFallback(bool returnsResult)
     {
         var root = Path.Combine(
             Path.GetTempPath(),
@@ -2581,7 +2629,13 @@ public class ArchiveSyncServiceTests
 
             var releases = new FakeArchiveReleaseClient
             {
-                ResolveUpstreamExceptionFactory = ct => new OperationCanceledException(ct)
+                UpstreamResult = new ArchiveUpstreamRepo("owner", "repo", "https://github.com/owner/repo.git", "main"),
+                ResolveUpstreamExceptionFactory = ct =>
+                {
+                    if (!returnsResult) return new OperationCanceledException(ct);
+                    cancellation.Cancel();
+                    return null;
+                }
             };
             var service = new ArchiveSyncService(git, clone, state, releases);
 

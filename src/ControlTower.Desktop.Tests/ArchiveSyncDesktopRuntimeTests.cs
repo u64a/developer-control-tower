@@ -14,11 +14,261 @@ using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
 using ControlTower.Desktop.ViewModels;
 using ControlTower.Infrastructure.Archive;
+using ControlTower.Infrastructure.Cache;
 
 namespace ControlTower.Desktop.Tests;
 
 public sealed class ArchiveSyncDesktopRuntimeTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ExplicitRefresh_ChangingSelectionDiscardsLateResultOrFailure(bool fail) =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = CreateControlTowerServiceForReload("first", Path.GetTempPath(), "", _ =>
+            {
+                started.SetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                if (fail) throw new IOException("offline");
+                return new RepoSnapshot { IsAvailable = true, Branch = "late" };
+            });
+            var vm = new MainViewModel(service);
+            vm.Load();
+            var first = vm.SelectedProject;
+            var second = CreateArchiveProject("second", "", "Pending");
+            second.StatusLine = "Second selected";
+            SeedProjects(vm, [first, second]);
+            vm.SelectedRow = vm.Projects[0];
+            var pending = vm.RefreshSelectedAsync();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            vm.SelectedRow = vm.Projects[1];
+            release.Set();
+            await pending;
+
+            Assert.Same(first, vm.Projects[0].Project);
+            Assert.Same(second, vm.SelectedProject);
+            Assert.Equal("Second selected", vm.StatusMessage);
+        });
+
+    [Fact]
+    public Task ExplicitRefresh_NewerResultWinsEvenWhenOlderScanFailsLast() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", Path.GetTempPath(), "", _ =>
+            {
+                if (!started.TrySetResult()) return new RepoSnapshot { IsAvailable = true, Branch = "fresh" };
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                throw new IOException("late failure");
+            }));
+            vm.Load();
+            var earlier = vm.RefreshSelectedAsync();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await vm.RefreshSelectedAsync();
+            var status = vm.StatusMessage;
+            release.Set();
+            await earlier;
+            Assert.Equal("fresh", vm.SelectedProject.Branch);
+            Assert.Equal(status, vm.StatusMessage);
+        });
+
+    [Theory]
+    [InlineData("manual", "manual")]
+    [InlineData("seed", "manual")]
+    [InlineData("selected", "manual")]
+    [InlineData("manual", "seed")]
+    [InlineData("manual", "selected")]
+    public Task OverlappingScans_NewerDirtyResultSurvivesLateCleanResultAndReload(string first, string second) =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory().FullName;
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                var service = CreateControlTowerServiceForReload("repo", root, "", _ =>
+                {
+                    if (!started.TrySetResult())
+                        return new RepoSnapshot { IsAvailable = true, IsDirty = true, Branch = "fresh" };
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    return new RepoSnapshot { IsAvailable = true, Branch = "old" };
+                }, new LocalSnapshotStore(Path.Combine(root, "cache")));
+                var vm = new MainViewModel(service);
+                vm.Load();
+                vm.SelectedRow.IsSelected = true;
+                Task Scan(string kind) => kind switch
+                {
+                    "seed" => vm.SeedLocalStatesAsync(),
+                    "selected" => vm.RefreshSelectedManyAsync(),
+                    "manual" => vm.RefreshSelectedAsync(),
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind))
+                };
+
+                var pending = Scan(first);
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Scan(second);
+                var status = vm.StatusMessage;
+                release.Set();
+                await pending;
+
+                Assert.Equal(status, vm.StatusMessage);
+                Assert.Equal("Dirty", vm.SelectedProject.WorkingTreeStatus);
+                Assert.Equal("fresh", Assert.Single(vm.Projects).Project.Branch);
+                vm.Load();
+                Assert.Equal("Dirty", vm.SelectedProject.WorkingTreeStatus);
+                Assert.Equal("fresh", vm.SelectedProject.Branch);
+            }
+            finally
+            {
+                release.Set();
+                TryDeleteDirectory(root);
+            }
+        });
+
+    [Fact]
+    public Task PortfolioReload_DiscardsPendingScanBeforeItCanPopulateTheCache() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory().FullName;
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                var snapshots = new LocalSnapshotStore(Path.Combine(root, "cache"));
+                var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", root, "", _ =>
+                {
+                    started.SetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    return new RepoSnapshot { IsAvailable = true, Branch = "stale" };
+                }, snapshots));
+                vm.Load();
+                var pending = vm.SeedLocalStatesAsync();
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await vm.LoadAsync();
+                var reloaded = vm.SelectedProject;
+                release.Set();
+                await pending;
+
+                Assert.Same(reloaded, vm.SelectedProject);
+                Assert.Null(snapshots.Load("repo"));
+            }
+            finally
+            {
+                release.Set();
+                TryDeleteDirectory(root);
+            }
+        });
+
+    [Fact]
+    public Task ExplicitRefresh_RetryKeepsArchiveStatusAndCheckedRowOnDispatcher() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var calls = 0;
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", Path.GetTempPath(), "", _ =>
+            {
+                Assert.False(dispatcher.CheckAccess());
+                if (++calls == 1) throw new IOException("offline");
+                return new RepoSnapshot { IsAvailable = true, Branch = "updated" };
+            }));
+            await vm.RefreshSelectedAsync();
+            Assert.Equal("No project selected", vm.StatusMessage);
+            vm.Load();
+            vm.SelectedRow.IsSelected = true;
+            var cached = vm.SelectedProject;
+            await vm.RefreshSelectedAsync();
+            Assert.Same(cached, vm.SelectedProject);
+            Assert.Contains("offline", vm.StatusMessage);
+
+            var updatedOnDispatcher = false;
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(vm.SelectedProject)) updatedOnDispatcher = dispatcher.CheckAccess();
+            };
+            await vm.RefreshSelectedAsync();
+            Assert.True(updatedOnDispatcher);
+            Assert.Equal("updated", vm.SelectedProject.Branch);
+            Assert.Equal("Pending", vm.SelectedProject.ArchiveStatus);
+            Assert.True(vm.SelectedRow.IsSelected);
+        });
+
+    [Fact]
+    public Task ArchiveBatch_UnreadableStateAndStaleProgressCannotHideLaterResults() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("ct-archive-batch-").FullName;
+            try
+            {
+                var projects = new[] { "unreadable", "stale", "complete" }
+                    .Select(id => CreateArchiveProject(id, $"https://example.invalid/{id}.git", "Pending")).ToArray();
+                var states = new SpyArchiveStateStore { UnreadableId = "unreadable" };
+                foreach (var project in projects.Skip(1))
+                {
+                    var path = Path.Combine(root, project.Id);
+                    Directory.CreateDirectory(Path.Combine(path, ".git"));
+                    states.States[project.Id] = new ArchiveRepoState
+                    {
+                        ProjectId = project.Id,
+                        ArchivePath = path,
+                        UpstreamStatus = project.Id == "stale" ? ArchiveUpstreamStatus.Unavailable : ArchiveUpstreamStatus.Reachable,
+                        ReleaseStatus = ArchiveReleaseStatus.NoCurrentRelease
+                    };
+                }
+                var sync = new SpyArchiveSyncService
+                {
+                    ResultFactory = request => request.ProjectId == "stale"
+                        ? new(request.ProjectId, ArchiveSyncStatus.Failed, "current failure", null)
+                        : new(request.ProjectId, ArchiveSyncStatus.Succeeded, "ok", null)
+                };
+                var vm = CreateViewModel(projects, sync, new PassThroughSafetyService(), states,
+                    root, ArchiveWorkingSourceInventory.Complete([]));
+                await vm.RunArchiveSyncAsync();
+                sync.LastProgress!.Report("late progress");
+                await Dispatcher.Yield(DispatcherPriority.Background);
+
+                Assert.Equal(3, sync.Requests.Count);
+                Assert.Equal(3, states.LoadCalls);
+                Assert.Equal(1, vm.LastArchiveSyncOutcome!.SucceededCount);
+                Assert.Equal(2, vm.LastArchiveSyncOutcome.FailedCount);
+                Assert.Contains("unreadable", projects[0].ArchiveStatusDetail);
+                Assert.Equal("current failure", projects[1].ArchiveStatusDetail);
+                Assert.Equal("No current release", projects[2].ArchiveStatus);
+                Assert.Equal(vm.LastArchiveSyncOutcome.Message, vm.ArchiveSyncStatusText);
+                Assert.False(vm.ArchiveSyncActive);
+            }
+            finally
+            {
+                TryDeleteDirectory(root);
+            }
+        });
+
+    [Fact]
+    public void ArchiveRows_FilterAndSortPreserveSelectionAndCheckedItems()
+    {
+        var first = CreateArchiveProject("alpha", "", "Needs sync");
+        var second = CreateArchiveProject("beta", "", "Needs sync");
+        first.Risk = ProjectRisk.Healthy;
+        second.Risk = ProjectRisk.Unavailable;
+        var vm = new MainViewModel(null!, null, null, null);
+        SeedProjects(vm, [first, second]);
+        vm.SelectedRow = vm.Projects[1];
+        vm.SelectedSortMode = ProjectSortModes.NeedsAttention;
+        Assert.Same(second, vm.SelectedRow.Project);
+        Assert.Same(second, vm.Projects[0].Project);
+        vm.Projects[1].IsSelected = true;
+        vm.ShowAttentionOnly = true;
+        Assert.Same(second, Assert.Single(vm.Projects).Project);
+        vm.ShowAttentionOnly = false;
+        Assert.True(vm.Projects[1].IsSelected);
+        vm.SearchText = "no matching project";
+        Assert.Empty(vm.Projects);
+        Assert.Null(vm.SelectedProject);
+    }
+
     [Theory]
     [InlineData("equal")]
     [InlineData("root-contains-source")]
@@ -587,7 +837,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     [Fact]
     public async Task ProjectRow_SameReferenceOverviewMutation_RaisesBindingVisibleChange()
     {
-        await RunOnStaAsync(async () =>
+        await StaDispatcher.RunAsync(async () =>
         {
             var overview = CreateArchiveProject(
                 "archive-main",
@@ -890,7 +1140,9 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     private static ControlTowerService CreateControlTowerServiceForReload(
         string projectId,
         string localPath,
-        string remoteUrl)
+        string remoteUrl,
+        Func<string, RepoSnapshot>? scan = null,
+        ISnapshotStore? snapshots = null)
     {
         var projectRoot = Path.Combine(localPath, projectId);
         var portfolio = new FakePortfolioProvider();
@@ -922,8 +1174,8 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             projectProvider,
             new FakeProductMapProvider(),
             new FakePlanningBoardProvider(),
-            new FakeRepoScanner(),
-            new FakeSnapshotStore(),
+            new FakeRepoScanner(scan),
+            snapshots ?? new FakeSnapshotStore(),
             new FakeLaunchService(),
             new FakeRegistrationService());
     }
@@ -958,42 +1210,6 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             new NoOpCloneService(),
             new NoOpArchiveStateStore(),
             new NoOpArchiveReleaseClient());
-    }
-
-    private static Task RunOnStaAsync(Func<Task> body)
-    {
-        var completion = new TaskCompletionSource<object?>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
-        {
-            var dispatcher = Dispatcher.CurrentDispatcher;
-            SynchronizationContext.SetSynchronizationContext(
-                new DispatcherSynchronizationContext(dispatcher));
-
-            dispatcher.BeginInvoke(new Action(async () =>
-            {
-                try
-                {
-                    await body();
-                    completion.SetResult(null);
-                }
-                catch (Exception ex)
-                {
-                    completion.SetException(ex);
-                }
-                finally
-                {
-                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
-                }
-            }));
-
-            Dispatcher.Run();
-        });
-
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.IsBackground = true;
-        thread.Start();
-        return completion.Task;
     }
 
     private static void TryDeleteDirectory(string path)
@@ -1061,9 +1277,9 @@ public sealed class ArchiveSyncDesktopRuntimeTests
         public PlanningBoardLoadResult ParseFromContent(string yamlContent, string sourceLabel) => new();
     }
 
-    private sealed class FakeRepoScanner : IRepoScanner
+    private sealed class FakeRepoScanner(Func<string, RepoSnapshot>? scan = null) : IRepoScanner
     {
-        public RepoSnapshot Scan(string repoPath) => new() { RepoPath = repoPath ?? string.Empty };
+        public RepoSnapshot Scan(string repoPath) => scan?.Invoke(repoPath) ?? new RepoSnapshot { RepoPath = repoPath ?? string.Empty };
     }
 
     private sealed class FakeSnapshotStore : ISnapshotStore
@@ -1093,6 +1309,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     private sealed class SpyArchiveSyncService : IArchiveSyncService
     {
         public List<ArchiveSyncRequest> Requests { get; } = new();
+        public IProgress<string>? LastProgress { get; private set; }
         public Func<ArchiveSyncRequest, Exception>? ExceptionFactory { get; set; }
         public Func<ArchiveSyncRequest, ArchiveSyncResult>? ResultFactory { get; set; }
 
@@ -1102,6 +1319,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             CancellationToken ct)
         {
             Requests.Add(request);
+            LastProgress = progress;
 
             var exception = ExceptionFactory?.Invoke(request);
             if (exception != null)
@@ -1119,11 +1337,13 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     {
         public Dictionary<string, ArchiveRepoState> States { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int LoadCalls { get; private set; }
+        public string? UnreadableId { get; init; }
         public int SaveCalls { get; private set; }
 
         public ArchiveRepoState Load(string projectId)
         {
             LoadCalls++;
+            if (projectId == UnreadableId) throw new IOException("unreadable");
             if (States.TryGetValue(projectId, out var state))
             {
                 return state;

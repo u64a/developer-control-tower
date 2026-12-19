@@ -1,6 +1,6 @@
 # Architecture
 
-Developer Control Tower is a .NET 10 WPF application with four projects:
+Developer Control Tower is a .NET 10 WPF application with five projects:
 
 | Project | Responsibility |
 |---|---|
@@ -8,6 +8,7 @@ Developer Control Tower is a .NET 10 WPF application with four projects:
 | `ControlTower.Infrastructure` | Git, YAML, filesystem, SSH, credentials, library, launch, update, and uninstall adapters |
 | `ControlTower.Desktop` | WPF presentation and composition |
 | `ControlTower.Tests` | Unit, integration, security, and regression coverage |
+| `ControlTower.Desktop.Tests` | Runtime view-model, WPF binding, and dispatcher tests |
 
 ## Sources of truth
 
@@ -29,6 +30,20 @@ Developer Control Tower is a .NET 10 WPF application with four projects:
 - Mutable data never lives inside Velopack's replaceable `current` directory.
 - Package updates require explicit confirmation and use separate x64/ARM64
   channels.
+
+## Change boundaries
+
+- `ProjectIdentity` preserves explicit IDs and derives new ones. `OverviewComposer`
+  supplies typed risk and activity signals alongside their labels. `ProjectViewPolicy`
+  filters and orders those signals; Desktop retains selection and binding state.
+- Relocation preflight inspects the destination without creating it. Core
+  coordinates clone, optional copying, verification, rebind and optional
+  source removal. `IRelocateFileSystem` keeps local disk access in Infrastructure.
+  An unverified requested transfer prevents removal of the source.
+- Library updates validate existing YAML before editing it. Registry and
+  asset files are each replaced from a same-directory staging file, not as
+  one transaction. A metadata failure after a copy does not undo the copy.
+  Local and SSH previews share file selection; neither deploys `asset.yml`.
 
 ## Security boundaries
 

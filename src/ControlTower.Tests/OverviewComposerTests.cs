@@ -59,6 +59,48 @@ public class OverviewComposerTests
     }
 
     [Fact]
+    public void ProjectView_SortsBySignalsAndFiltersIndependentlyOfLabels()
+    {
+        var clock = new FakeClock(new DateTime(2026, 1, 20, 0, 0, 0, DateTimeKind.Utc));
+        ProjectOverview Row(string name, int age, bool upstream = true, bool dirty = false)
+        {
+            var snapshot = MakeSnapshot(lastCommit: clock.UtcNow.AddDays(-age), hasUpstream: upstream, dirty: dirty);
+            var row = OverviewComposer.Compose(MakeProject(name, name), null, null, snapshot, null, clock);
+            row.Group = "Work";
+            row.RiskSummary = row.ActivitySummary = "Translated";
+            return row;
+        }
+        var dirty = Row("Dirty", 7, dirty: true);
+        var stale = Row("Old", 14);
+        var healthy = Row("Today", 0);
+        var unpublished = Row("Local", 1, upstream: false);
+        var ungrouped = Row("First", 0, dirty: true);
+        ungrouped.Group = "Ungrouped";
+        ProjectOverview[] rows = [healthy, ungrouped, stale, unpublished, dirty];
+
+        Assert.Equal([dirty, stale, unpublished, healthy, ungrouped],
+            ProjectViewPolicy.Apply(rows, "", null, false, ProjectSortModes.NeedsAttention));
+        Assert.Equal([healthy, unpublished, dirty, stale, ungrouped],
+            ProjectViewPolicy.Apply(rows, "", null, false, ProjectSortModes.RecentActivity));
+        Assert.Equal([dirty, stale, ungrouped],
+            ProjectViewPolicy.Apply(rows, "", null, true, ProjectSortModes.Name));
+        Assert.Same(stale, Assert.Single(ProjectViewPolicy.Apply(rows, " OLD ", stale.RepoState, true, ProjectSortModes.Name)));
+    }
+
+    [Fact]
+    public void Compose_CredentialBearingOrigin_ExposesOnlyCleanLinksAndWarns()
+    {
+        var snapshot = MakeSnapshot();
+        snapshot.OriginUrl = "https:/" + "/user:sample@github.com/org/repo.git";
+
+        var overview = OverviewComposer.Compose(MakeProject(), null, null, snapshot, null);
+
+        Assert.Equal("https://github.com/org/repo.git", overview.OriginUrl);
+        Assert.Equal("https://github.com/org/repo", overview.GitHubUrl);
+        Assert.Contains("credentials", overview.StatusLine);
+    }
+
+    [Fact]
     public void Compose_WithMinimalProject_ProducesValidOverview()
     {
         var project = MakeProject();

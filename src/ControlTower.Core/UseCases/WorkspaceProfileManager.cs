@@ -8,6 +8,8 @@ using ControlTower.Core.Validation;
 
 namespace ControlTower.Core.UseCases
 {
+    public sealed record ProfileMembershipUpdate(bool Changed, string MembershipError = null, string FallbackError = null);
+
     public sealed class WorkspaceProfileManager
     {
         private readonly IWorkspaceProfileProvider _profileProvider;
@@ -167,6 +169,27 @@ namespace ControlTower.Core.UseCases
         public void SelectSyntheticFallback()
         {
             _selectionStore.Save(WorkspaceProfilePolicy.AllProjectsProfileId);
+        }
+
+        // Registration is already durable. A profile failure must not cause a second registration.
+        public ProfileMembershipUpdate IncludeRegisteredProject(WorkspaceProfile profile, string projectId)
+        {
+            try
+            {
+                return new ProfileMembershipUpdate(AppendProjectToActive(profile, projectId));
+            }
+            catch (Exception membershipError)
+            {
+                try
+                {
+                    SelectSyntheticFallback();
+                    return new ProfileMembershipUpdate(true, membershipError.Message);
+                }
+                catch (Exception fallbackError)
+                {
+                    return new ProfileMembershipUpdate(false, membershipError.Message, fallbackError.Message);
+                }
+            }
         }
 
         private WorkspaceProfileCatalog LoadUsableCatalog()

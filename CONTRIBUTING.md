@@ -51,6 +51,24 @@ To prove the x64 and ARM64 release packages locally:
 .\Build-ReleasePackages.ps1
 ```
 
+## Change risk
+
+After the locked solution restore, run `.\Measure-ChangeRisk.ps1 -Check`
+with PowerShell 7. This runs both test projects in Debug for local source
+symbols, independent of the locked Release build. It writes method scores to
+`.artifacts\change-risk\scores.csv`. Omit `-Check` to measure without the gate.
+
+Coverage is the union of executable source lines across both runs. The scope
+is production C#, excluding auto-properties, generated files and XAML.
+Complexity (CC) is one plus the extra outcomes per decision in OpenCover,
+not the raw Coverlet branch count. CRAP = CC + CC² × (1 − coverage)³, using
+coverage as a fraction. Compiler-generated state machines can affect CC.
+
+CI limits the total counts at CRAP >=30, CRAP >=100 and CC >=30. Reduce the
+limits as improvements prove stable. These are aggregate budgets, not a
+substitute for reviewing individual methods. Test observable outcomes and
+failure paths first; even full coverage cannot reduce CRAP below CC.
+
 ## Pull requests
 
 - Keep changes small and complete.

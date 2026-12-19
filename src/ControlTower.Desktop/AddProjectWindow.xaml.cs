@@ -1,19 +1,17 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
+using ControlTower.Desktop.ViewModels;
 
 namespace ControlTower.Desktop
 {
     public partial class AddProjectWindow : Window
     {
-        private readonly IProjectCreationService _creationService;
-        private readonly IReadOnlyList<RepoStore> _stores;
-        private readonly bool _hasUnresolvedSsh;
-        private readonly string _missingStoreId;
+        private readonly ProjectEditorViewModel _editor;
 
         public AddProjectWindow(
             IProjectCreationService creationService,
@@ -24,33 +22,7 @@ namespace ControlTower.Desktop
         {
             InitializeComponent();
 
-            _creationService = creationService;
-            _stores = stores ?? Array.Empty<RepoStore>();
-
-            // Detect unresolved SSH edit: StoreId is empty but the project has SSH identity.
-            // sshTargetHint is set by the caller only when the service layer failed to derive
-            // a StoreId from the SSH target (i.e. no configured store matched). In that state
-            // the dialog must NOT silently default to the Local store.
-            _hasUnresolvedSsh = existingRequest != null
-                && string.IsNullOrWhiteSpace(existingRequest.StoreId)
-                && !string.IsNullOrWhiteSpace(sshTargetHint);
-
-            // Detect missing configured store: StoreId is nonempty but no current store matches.
-            _missingStoreId = null;
-            if (existingRequest != null && !string.IsNullOrWhiteSpace(existingRequest.StoreId))
-            {
-                bool found = false;
-                foreach (var s in _stores)
-                {
-                    if (string.Equals(s.Id, existingRequest.StoreId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found)
-                    _missingStoreId = existingRequest.StoreId;
-            }
+            _editor = new ProjectEditorViewModel(creationService, stores, existingRequest, sshTargetHint);
 
             if (knownGroups != null)
             {
@@ -60,23 +32,19 @@ namespace ControlTower.Desktop
                 }
             }
             // Populate store dropdown
-            foreach (var store in _stores)
+            foreach (var store in _editor.Stores)
             {
                 var label = store.IsSsh
                     ? $"{store.Id}  (SSH — {store.Host}:{store.Root})"
                     : $"{store.Id}  ({store.Root})";
-                StoreComboBox.Items.Add(new ComboBoxItem { Content = label, Tag = store.Id });
+                StoreComboBox.Items.Add(new ComboBoxItem { Content = label, Tag = store });
             }
 
-            if (StoreComboBox.Items.Count > 0)
-            {
-                StoreComboBox.SelectedIndex = 0;
-            }
+            StoreComboBox.SelectedIndex = _editor.InitialStoreIndex;
+            StoreComboBox.IsEnabled = !_editor.HasUnresolvedSsh && _editor.MissingStoreId == null;
 
             if (existingRequest != null)
             {
-                CreationRequest = existingRequest;
-
                 DialogTitleTextBlock.Text = "Edit project";
                 DialogSubtitleTextBlock.Text = "Update the project metadata.";
                 SaveButtonTextBlock.Text = "Update";
@@ -87,18 +55,6 @@ namespace ControlTower.Desktop
                 GitHubUrlTextBox.Text = existingRequest.GitHubUrl;
                 AdoUrlTextBox.Text = existingRequest.AdoUrl;
                 GroupComboBox.Text = existingRequest.Group ?? string.Empty;
-
-                // Select the matching store
-                for (int i = 0; i < StoreComboBox.Items.Count; i++)
-                {
-                    var item = StoreComboBox.Items[i] as ComboBoxItem;
-                    if (item?.Tag is string storeId &&
-                        string.Equals(storeId, existingRequest.StoreId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        StoreComboBox.SelectedIndex = i;
-                        break;
-                    }
-                }
 
                 var lifecycle = string.IsNullOrWhiteSpace(existingRequest.LifecycleState)
                     ? "active"
@@ -117,15 +73,6 @@ namespace ControlTower.Desktop
             DisplayNameTextBox.TextChanged += (_, _) => UpdateResolvedPath();
             FolderNameTextBox.TextChanged += (_, _) => UpdateResolvedPath();
 
-            // When SSH identity is unresolved or the configured store is missing,
-            // clear and lock the store selector so the default index-0 selection
-            // does not leak through.
-            if (_hasUnresolvedSsh || _missingStoreId != null)
-            {
-                StoreComboBox.SelectedIndex = -1;
-                StoreComboBox.IsEnabled = false;
-            }
-
             // Refresh resolved path after all fields and event handlers are wired.
             UpdateResolvedPath();
         }
@@ -143,7 +90,7 @@ namespace ControlTower.Desktop
 
         private void UpdateResolvedPath()
         {
-            if (_hasUnresolvedSsh)
+            if (_editor.HasUnresolvedSsh)
             {
                 StoreHintText.Text = "⚠ SSH store not matched — configure a matching store in Settings.";
                 StoreHintText.Foreground = FindResource("WarningBrush") as System.Windows.Media.Brush
@@ -152,9 +99,9 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            if (_missingStoreId != null)
+            if (_editor.MissingStoreId != null)
             {
-                StoreHintText.Text = $"⚠ Configured store '{_missingStoreId}' no longer exists.";
+                StoreHintText.Text = $"⚠ Configured store '{_editor.MissingStoreId}' no longer exists.";
                 StoreHintText.Foreground = FindResource("WarningBrush") as System.Windows.Media.Brush
                     ?? StoreHintText.Foreground;
                 ResolvedPathText.Text = "Store missing — re-add it in Settings or cancel.";
@@ -168,34 +115,31 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var folder = (FolderNameTextBox.Text ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(folder))
-            {
-                // Derive from display name
-                folder = BuildProjectId((DisplayNameTextBox.Text ?? string.Empty).Trim());
-            }
-
-            if (string.IsNullOrWhiteSpace(folder))
-            {
-                ResolvedPathText.Text = $"Will be created in: {store.Root}";
-                return;
-            }
-
-            if (store.IsSsh)
-            {
-                ResolvedPathText.Text = $"Will be at: {store.Host}:{store.Root}\\{folder}";
-                StoreHintText.Text = $"SSH remote — {store.User}@{store.Host}";
-            }
-            else
-            {
-                ResolvedPathText.Text = $"Will be at: {store.Root}\\{folder}";
-                StoreHintText.Text = "Local store";
-            }
+            var folder = _editor.PreviewFolder(FolderNameTextBox.Text, DisplayNameTextBox.Text);
+            var root = store.IsSsh ? $"{store.Host}:{store.Root}" : store.Root;
+            var separator = store.IsSsh && store.Root.StartsWith('/') ? "/" : "\\";
+            StoreHintText.Text = store.IsSsh ? $"SSH remote — {store.User}@{store.Host}" : "Local store";
+            ResolvedPathText.Text = folder.Length == 0
+                ? $"Will be created in: {root}"
+                : $"Will be at: {root.TrimEnd('/', '\\')}{separator}{folder}";
         }
 
-        private void SaveClick(object sender, RoutedEventArgs e)
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
-            if (_hasUnresolvedSsh)
+            base.OnClosing(e);
+            if (_editor.IsSaving) e.Cancel = true;
+        }
+
+        private async void SaveClick(object sender, RoutedEventArgs e)
+        {
+            await SaveAsync();
+            if (Created) DialogResult = true;
+        }
+
+        internal async Task SaveAsync()
+        {
+            if (_editor.IsSaving) return;
+            if (_editor.HasUnresolvedSsh)
             {
                 MessageBox.Show(this,
                     "This project's SSH location does not match any configured store.\n\n" +
@@ -206,10 +150,10 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            if (_missingStoreId != null)
+            if (_editor.MissingStoreId != null)
             {
                 MessageBox.Show(this,
-                    $"The configured store '{_missingStoreId}' no longer exists.\n\n" +
+                    $"The configured store '{_editor.MissingStoreId}' no longer exists.\n\n" +
                     "Re-add the store in Settings before saving, or cancel.",
                     "Store Not Found",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -232,27 +176,16 @@ namespace ControlTower.Desktop
                 return;
             }
 
-            var folder = (FolderNameTextBox.Text ?? string.Empty).Trim();
-            var lifecycleItem = LifecycleComboBox.SelectedItem as ComboBoxItem;
-
-            var lifecycle = lifecycleItem?.Content?.ToString();
-            if (string.IsNullOrWhiteSpace(lifecycle))
-            {
-                lifecycle = "active";
-            }
-
             var request = new ProjectCreationRequest
             {
-                ProjectId = CreationRequest?.ProjectId ?? string.Empty,
-                DisplayName = displayName,
-                Summary = (SummaryTextBox.Text ?? string.Empty).Trim(),
-                LifecycleState = lifecycle,
                 StoreId = store.Id,
-                Folder = folder,
-                GitHubUrl = (GitHubUrlTextBox.Text ?? string.Empty).Trim(),
-                AdoUrl = (AdoUrlTextBox.Text ?? string.Empty).Trim(),
-                Group = (GroupComboBox.Text ?? string.Empty).Trim(),
-                AdoptExisting = true
+                DisplayName = displayName,
+                Summary = SummaryTextBox.Text,
+                LifecycleState = (LifecycleComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString(),
+                Folder = FolderNameTextBox.Text,
+                GitHubUrl = GitHubUrlTextBox.Text,
+                AdoUrl = AdoUrlTextBox.Text,
+                Group = GroupComboBox.Text
             };
 
             StatusText.Text = store.IsSsh
@@ -261,19 +194,15 @@ namespace ControlTower.Desktop
             StatusText.Foreground = FindResource("SecondaryTextBrush") as System.Windows.Media.Brush
                 ?? StatusText.Foreground;
 
-            // Force UI update
-            System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(
-                () => { }, System.Windows.Threading.DispatcherPriority.Render);
-
-            var result = _creationService.CreateProject(request);
+            IsEnabled = false;
+            var result = await _editor.SaveAsync(request);
+            IsEnabled = true;
 
             if (result.Success)
             {
                 CreationRequest = request;
                 CreationRequest.ProjectId = result.ProjectId;
                 Created = true;
-                DialogResult = true;
-                Close();
             }
             else
             {
@@ -289,39 +218,6 @@ namespace ControlTower.Desktop
             Close();
         }
 
-        private RepoStore GetSelectedStore()
-        {
-            var selected = StoreComboBox.SelectedItem as ComboBoxItem;
-            if (selected?.Tag is not string storeId)
-            {
-                return null;
-            }
-
-            return _stores.FirstOrDefault(s =>
-                string.Equals(s.Id, storeId, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static string BuildProjectId(string displayName)
-        {
-            if (string.IsNullOrWhiteSpace(displayName))
-            {
-                return string.Empty;
-            }
-
-            var builder = new System.Text.StringBuilder();
-            foreach (var c in displayName.Trim().ToLowerInvariant())
-            {
-                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-                {
-                    builder.Append(c);
-                }
-                else if (builder.Length == 0 || builder[builder.Length - 1] != '-')
-                {
-                    builder.Append('-');
-                }
-            }
-
-            return builder.ToString().Trim('-');
-        }
+        private RepoStore GetSelectedStore() => (StoreComboBox.SelectedItem as ComboBoxItem)?.Tag as RepoStore;
     }
 }

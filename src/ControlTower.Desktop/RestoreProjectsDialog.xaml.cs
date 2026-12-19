@@ -56,6 +56,10 @@ namespace ControlTower.Desktop
                 e.Cancel = true;
                 _vm.NotifyCloseBlocked();
             }
+            else
+            {
+                _vm.CancelScan();
+            }
         }
 
         private async void RescanClick(object sender, RoutedEventArgs e)

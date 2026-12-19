@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using ControlTower.Core.Validation;
 
 namespace ControlTower.Core.Models
@@ -18,6 +19,8 @@ namespace ControlTower.Core.Models
         /// YAML, schema errors). Empty when the portfolio loaded cleanly.
         /// </summary>
         public IList<ValidationIssue> Issues { get; private set; }
+
+        public ValidationIssue LoadError => Issues.FirstOrDefault(issue => issue?.Severity == IssueSeverity.Error);
     }
 
     public sealed class ProjectRef

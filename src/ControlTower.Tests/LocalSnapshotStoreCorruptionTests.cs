@@ -33,6 +33,17 @@ public class LocalSnapshotStoreCorruptionTests : IDisposable
     }
 
     [Fact]
+    public void Load_MisCasedRequiredKeyCannotSilentlyDefaultToClean()
+    {
+        _store.Save("project", new RepoSnapshot { IsDirty = true });
+        var path = FilePath("project");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("IsDirty=", "isdirty="));
+
+        Assert.Null(_store.Load("project", out var issues));
+        Assert.Contains("missing: IsDirty", Assert.Single(issues).Message);
+    }
+
+    [Fact]
     public void Load_RoundTrip_Succeeds()
     {
         var snap = new RepoSnapshot
@@ -54,6 +65,24 @@ public class LocalSnapshotStoreCorruptionTests : IDisposable
         Assert.Empty(issues);
         Assert.Equal("main", loaded!.Branch);
         Assert.Equal(1, loaded.AheadBy);
+    }
+
+    [Fact]
+    public void OriginCredentials_AreNotSavedAndAreRemovedOnLegacyLoad()
+    {
+        var origin = "ssh://git:sample@example.org/repo.git";
+        var safe = "ssh://git@example.org/repo.git";
+        _store.Save("p1", new RepoSnapshot { IsAvailable = true, OriginUrl = origin });
+        var path = FilePath("p1");
+        Assert.DoesNotContain("sample", File.ReadAllText(path));
+        Assert.Equal(safe, _store.Load("p1").OriginUrl);
+        Assert.True(_store.Load("p1").OriginHasCredentials);
+
+        _store.Save("p1", new RepoSnapshot { IsAvailable = true, OriginUrl = safe });
+        File.WriteAllText(path, File.ReadAllText(path).Replace(safe, origin));
+        Assert.Equal(safe, _store.Load("p1").OriginUrl);
+        Assert.DoesNotContain("sample", File.ReadAllText(path));
+        Assert.True(_store.Load("p1").OriginHasCredentials);
     }
 
     [Fact]

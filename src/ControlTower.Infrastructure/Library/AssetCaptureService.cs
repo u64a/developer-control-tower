@@ -21,9 +21,7 @@ namespace ControlTower.Infrastructure.Library
             new(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", RegexOptions.Compiled);
 
         private readonly ILibraryProvider _libraryProvider;
-        private readonly IStoreProvider _storeProvider;
-        private readonly ICredentialStore _credentialStore;
-        private readonly SshNetClientFactory _sshClientFactory;
+        private readonly SshAssetConnection _connection;
 
         public AssetCaptureService(ILibraryProvider libraryProvider)
             : this(libraryProvider, null, null, null)
@@ -37,9 +35,8 @@ namespace ControlTower.Infrastructure.Library
             SshNetClientFactory sshClientFactory)
         {
             _libraryProvider = libraryProvider;
-            _storeProvider = storeProvider;
-            _credentialStore = credentialStore;
-            _sshClientFactory = sshClientFactory;
+            if (storeProvider != null && credentialStore != null && sshClientFactory != null)
+                _connection = new SshAssetConnection(storeProvider, credentialStore, sshClientFactory);
         }
 
         public AssetCaptureResult CaptureFromLocal(
@@ -82,7 +79,7 @@ namespace ControlTower.Infrastructure.Library
             string remoteRelativePath,
             string fromProjectId)
         {
-            if (_storeProvider == null || _credentialStore == null || _sshClientFactory == null)
+            if (_connection == null)
             {
                 return Fail("SSH services not configured.");
             }
@@ -105,73 +102,17 @@ namespace ControlTower.Infrastructure.Library
                 return Fail("Remote relative path must be inside the project root and not escape with '..'.");
             }
 
-            // Parse user@host:remoteRoot
-            var sep = sshTarget.IndexOf(':');
-            if (sep <= 1 || sep >= sshTarget.Length - 1)
+            if (!_connection.TryPrepare(sshTarget, remoteRelativePath, out var store, out _,
+                    out var remoteAssetFolder, out var remoteIsWindows, out var issue))
             {
-                return Fail("SSH target is not a recognised host:path.");
+                return Fail(issue);
             }
-            var hostPart = sshTarget.Substring(0, sep);
-            var remoteProjectRoot = sshTarget.Substring(sep + 1).Trim();
-
-            string user = null;
-            var hostname = hostPart;
-            var atIdx = hostPart.IndexOf('@');
-            if (atIdx > 0)
-            {
-                user = hostPart.Substring(0, atIdx);
-                hostname = hostPart.Substring(atIdx + 1);
-            }
-
-            var store = FindMatchingStore(hostname, user);
-            if (store == null)
-            {
-                return Fail($"No SSH store configured for host '{hostname}'.");
-            }
-
-            var password = string.IsNullOrWhiteSpace(store.CredentialTarget)
-                ? string.Empty
-                : _credentialStore.GetPassword(store.CredentialTarget);
-            int port = store.Port > 0 ? store.Port : 22;
-            var sshUser = user ?? store.User;
-
-            // Detect remote OS for path joining and SFTP normalisation.
-            bool remoteIsWindows;
-            try
-            {
-                _sshClientFactory.EnsureHostKeyPolicyConfigured();
-                using var probe = _sshClientFactory.CreateSshClient(
-                    hostname,
-                    port,
-                    sshUser,
-                    password,
-                    TimeSpan.FromSeconds(10));
-                probe.Connect();
-                using var cmd = probe.RunCommand("echo %OS%");
-                remoteIsWindows = cmd.Result?.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0;
-                probe.Disconnect();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Error("capture.ssh", "SSH probe failed", ex);
-                return Fail("Could not connect to SSH host: " + ex.Message);
-            }
-
-            var sep2 = remoteIsWindows ? '\\' : '/';
-            var remoteRel = remoteIsWindows ? remoteRelativePath.Replace('/', '\\') : remoteRelativePath.Replace('\\', '/');
-            var remoteAssetFolder = remoteProjectRoot.TrimEnd('/', '\\') + sep2 + remoteRel.TrimStart('/', '\\');
-            var remoteSftp = NormaliseSftpPath(remoteAssetFolder, remoteIsWindows);
+            var remoteSftp = SshAssetConnection.SftpPath(remoteAssetFolder, remoteIsWindows);
 
             int copied = 0;
             try
             {
-                Directory.CreateDirectory(destRoot);
-                using var sftp = _sshClientFactory.CreateSftpClient(
-                    hostname,
-                    port,
-                    sshUser,
-                    password,
-                    TimeSpan.FromSeconds(10));
+                using var sftp = _connection.CreateSftp(store);
                 sftp.Connect();
 
                 if (!sftp.Exists(remoteSftp))
@@ -180,13 +121,15 @@ namespace ControlTower.Infrastructure.Library
                     return Fail($"Remote source not found at {remoteSftp}.");
                 }
 
+                Directory.CreateDirectory(destRoot);
                 copied = DownloadTree(sftp, remoteSftp, destRoot);
                 sftp.Disconnect();
             }
             catch (Exception ex)
             {
-                AppLogger.Error("capture.ssh", "SFTP download failed", ex);
-                return Fail("SFTP download failed: " + ex.Message);
+                var message = SshAssetConnection.Failure("SFTP download failed", ex);
+                AppLogger.Error("capture.ssh", message);
+                return Fail(message);
             }
 
             return FinishCapture(libraryRoot, type, destRoot, relPath, assetId, fromProjectId, copied,
@@ -322,29 +265,6 @@ namespace ControlTower.Infrastructure.Library
         }
 
         // ---- SFTP helpers ----
-
-        private RepoStore FindMatchingStore(string hostname, string user)
-        {
-            var stores = _storeProvider?.GetStores();
-            if (stores == null || stores.Count == 0) return null;
-            var match = stores.FirstOrDefault(s =>
-                s.IsSsh &&
-                string.Equals(s.Host, hostname, StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(user) &&
-                string.Equals(s.User, user, StringComparison.OrdinalIgnoreCase));
-            return match ?? stores.FirstOrDefault(s =>
-                s.IsSsh && string.Equals(s.Host, hostname, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static string NormaliseSftpPath(string path, bool remoteIsWindows)
-        {
-            var p = (path ?? string.Empty).Replace('\\', '/');
-            if (remoteIsWindows && Regex.IsMatch(p, @"^[A-Za-z]:/"))
-            {
-                p = "/" + p;
-            }
-            return p;
-        }
 
         private static int DownloadTree(SftpClient sftp, string remoteDir, string localRoot)
         {

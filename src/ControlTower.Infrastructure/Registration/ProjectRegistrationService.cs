@@ -6,7 +6,6 @@ using System.Text;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
-using ControlTower.Core.Validation;
 
 namespace ControlTower.Infrastructure.Registration
 {
@@ -80,9 +79,7 @@ namespace ControlTower.Infrastructure.Registration
                 };
             }
 
-            var projectId = string.IsNullOrWhiteSpace(request.ProjectId)
-                ? BuildProjectId(request.DisplayName)
-                : request.ProjectId.Trim();
+            var projectId = ProjectIdentity.Resolve(request.ProjectId, request.DisplayName);
 
             if (!TryLoadPortfolioForMutation(out var portfolio, out var portfolioFailure))
             {
@@ -258,8 +255,7 @@ namespace ControlTower.Infrastructure.Registration
                 return false;
             }
 
-            var error = portfolio.Issues.FirstOrDefault(
-                issue => issue != null && issue.Severity == IssueSeverity.Error);
+            var error = portfolio.LoadError;
             if (error != null)
             {
                 var detail = string.IsNullOrWhiteSpace(error.Message)
@@ -405,20 +401,30 @@ namespace ControlTower.Infrastructure.Registration
             lines.Add("  ssh_target: " + EscapeScalar(request.SshTarget));
             lines.Add("  remote_url: " + EscapeScalar(remoteUrl));
             lines.Add(string.Empty);
+            AppendLaunch(lines, request, existingProject?.Launch);
+            lines.Add(string.Empty);
+            AppendDocs(lines, existingProject);
+            AppendExternalRefs(lines, existingProject);
+
+            return lines;
+        }
+
+        private static void AppendLaunch(ICollection<string> lines, ProjectRegistrationRequest request, LaunchTargets existing)
+        {
             lines.Add("launch:");
             lines.Add("  vscode_local: " + EscapeScalar(request.LocalPath));
             lines.Add("  vscode_ssh: " + EscapeScalar(BuildVsCodeSsh(request.SshTarget)));
             lines.Add("  github: " + EscapeScalar(request.GitHubUrl));
             lines.Add("  ado: " + EscapeScalar(request.AdoUrl));
             var launchEnvironment = request.LaunchEnvironment == null
-                ? existingProject?.Launch?.Environment
+                ? existing?.Environment
                 : LaunchEnvironmentCatalog.Normalize(request.LaunchEnvironment);
             if (!string.IsNullOrWhiteSpace(launchEnvironment))
             {
                 lines.Add("  environment: " + EscapeScalar(launchEnvironment));
             }
 
-            var autostart = request.CopilotAutostart ?? existingProject?.Launch?.CopilotAutostart;
+            var autostart = request.CopilotAutostart ?? existing?.CopilotAutostart;
             if (autostart != null && !autostart.IsDefault)
             {
                 lines.Add("  copilot_autostart:");
@@ -432,19 +438,13 @@ namespace ControlTower.Infrastructure.Registration
                 lines.Add("    integrated_terminal: " + (autostart.UseIntegratedTerminal ? "true" : "false"));
             }
 
-            var maintenance = request.VsCodeMaintenance ?? existingProject?.Launch?.VsCodeMaintenance;
+            var maintenance = request.VsCodeMaintenance ?? existing?.VsCodeMaintenance;
             if (maintenance != null && !maintenance.IsDefault)
             {
                 lines.Add("  vscode_maintenance:");
                 lines.Add("    update_vscode: " + (maintenance.UpdateVsCode ? "true" : "false"));
                 lines.Add("    update_extensions: " + (maintenance.UpdateExtensions ? "true" : "false"));
             }
-
-            lines.Add(string.Empty);
-            AppendDocs(lines, existingProject);
-            AppendExternalRefs(lines, existingProject);
-
-            return lines;
         }
 
         private static void AppendDocs(ICollection<string> lines, ProjectDefinition existingProject)
@@ -526,30 +526,6 @@ namespace ControlTower.Infrastructure.Registration
             return lines;
         }
 
-        private static string BuildProjectId(string displayName)
-        {
-            var builder = new StringBuilder();
-            foreach (var character in displayName.Trim().ToLowerInvariant())
-            {
-                if ((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9'))
-                {
-                    builder.Append(character);
-                }
-                else if (builder.Length == 0 || builder[builder.Length - 1] != '-')
-                {
-                    builder.Append('-');
-                }
-            }
-
-            var id = builder.ToString().Trim('-');
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                id = "project";
-            }
-
-            return id;
-        }
-
         private static string BuildVsCodeSsh(string sshTarget)
         {
             if (string.IsNullOrWhiteSpace(sshTarget))
@@ -586,12 +562,17 @@ namespace ControlTower.Infrastructure.Registration
             return "ssh-remote+" + host + path;
         }
 
-        private static ProjectDefinition LoadExistingProject(string metadataRoot, ProjectRegistrationRequest request)
+        private ProjectDefinition LoadExistingProject(string metadataRoot, ProjectRegistrationRequest request)
         {
             // Prefer the central metadata stub. Fall back to any legacy in-repo
             // .controltower (SourcePath / LocalPath) so docs and external_refs
             // survive the one-time move from repo-local to central metadata.
-            var candidates = new[] { metadataRoot, request?.SourcePath, request?.LocalPath };
+            if (File.Exists(Path.Combine(metadataRoot, ".controltower", "project.yml")))
+            {
+                return new Yaml.ProjectYamlProvider(Path.GetDirectoryName(_portfolioPath)).LoadProject(metadataRoot).Project;
+            }
+
+            var candidates = new[] { request?.SourcePath, request?.LocalPath };
             foreach (var root in candidates)
             {
                 if (string.IsNullOrWhiteSpace(root))

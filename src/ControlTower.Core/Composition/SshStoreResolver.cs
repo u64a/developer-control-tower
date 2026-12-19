@@ -65,107 +65,13 @@ namespace ControlTower.Core.Composition
             if (string.IsNullOrWhiteSpace(targetHost) || string.IsNullOrWhiteSpace(remotePath))
                 return false;
 
-            // Detect raw backslash presence BEFORE any normalization — needed for
-            // POSIX backslash rejection (POSIX paths must not contain '\').
-            bool rawRemoteHasBackslash = remotePath.IndexOf('\\') >= 0;
-
             string matchedStoreId = null;
             string matchedFolder = null;
 
             foreach (var store in stores)
             {
-                if (!store.IsSsh)
-                    continue;
-
-                // Ambiguous persisted syntax: '@' in User or ':' in Host would make
-                // the "user@host:path" target format unparseable — skip entirely.
-                if (!string.IsNullOrEmpty(store.User) && store.User.IndexOf('@') >= 0)
-                    continue;
-                if (!string.IsNullOrEmpty(store.Host) && store.Host.IndexOf(':') >= 0)
-                    continue;
-
-                // Skip stores with Host too short to be valid (< 2 characters).
-                if (string.IsNullOrEmpty(store.Host) || store.Host.Trim().Length < 2)
-                    continue;
-
-                // Case-insensitive exact host match.
-                if (!string.Equals(store.Host, targetHost, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                // Username safety: if the target specifies a user, the candidate
-                // store must have a matching non-blank User (case-sensitive). When
-                // the target omits a user, any store on that host is eligible.
-                if (targetUser != null)
-                {
-                    if (string.IsNullOrWhiteSpace(store.User))
-                        continue;
-                    if (!string.Equals(store.User, targetUser, StringComparison.Ordinal))
-                        continue;
-                }
-
-                var rawRoot = store.Root ?? string.Empty;
-                if (string.IsNullOrWhiteSpace(rawRoot))
-                    continue;
-
-                // POSIX filesystem root "/" special case.
-                bool isPosixFilesystemRoot = rawRoot.Length > 0 && rawRoot.TrimStart('/').Length == 0;
-
-                // Classify root style: Windows (drive letter), POSIX (leading '/'), or relative.
-                bool rootIsWindows = !isPosixFilesystemRoot && IsWindowsStylePath(rawRoot);
-                bool rootIsPosix = isPosixFilesystemRoot || IsPosixStylePath(rawRoot);
-                bool rootIsRelative = !rootIsWindows && !rootIsPosix;
-
-                // Effective style: absolute roots dictate style; relative roots
-                // infer from the raw target separators.
-                bool isWindows, isPosix;
-                if (rootIsRelative)
-                {
-                    isWindows = rawRemoteHasBackslash;
-                    isPosix = !rawRemoteHasBackslash;
-                }
-                else
-                {
-                    isWindows = rootIsWindows;
-                    isPosix = rootIsPosix;
-                }
-
-                // POSIX rejects any backslash rather than converting it.
-                if (isPosix && rawRemoteHasBackslash)
-                    continue;
-
-                // Normalize: only Windows style converts '\' to '/'.
-                var normalizedRemotePath = isWindows ? remotePath.Replace('\\', '/') : remotePath;
-                var normalizedRoot = isWindows ? rawRoot.Replace('\\', '/') : rawRoot;
-
-                // Trim trailing separators; handle filesystem root "/" → empty prefix.
-                normalizedRoot = isPosixFilesystemRoot ? string.Empty : normalizedRoot.TrimEnd('/');
-
-                // For absolute roots, reject mismatched absolute targets.
-                if (!rootIsRelative)
-                {
-                    bool remoteIsAbsWindows = IsWindowsStylePath(normalizedRemotePath);
-                    bool remoteIsAbsPosix = IsPosixStylePath(normalizedRemotePath);
-                    if (remoteIsAbsWindows || remoteIsAbsPosix)
-                    {
-                        if (isWindows && !remoteIsAbsWindows) continue;
-                        if (isPosix && !remoteIsAbsPosix) continue;
-                    }
-                }
-
-                // POSIX is case-sensitive; Windows is not.
-                var pathComparison = isPosix
-                    ? StringComparison.Ordinal
-                    : StringComparison.OrdinalIgnoreCase;
-
-                // Prefix check: "root/" boundary prevents partial-segment matches.
-                var requiredPrefix = normalizedRoot + "/";
-                if (!normalizedRemotePath.StartsWith(requiredPrefix, pathComparison))
-                    continue;
-
-                var remainder = normalizedRemotePath.Substring(requiredPrefix.Length);
-
-                // Exactly one non-empty segment — no nesting allowed.
-                if (string.IsNullOrEmpty(remainder) || remainder.IndexOf('/') >= 0)
+                if (!MatchesEndpoint(store, targetHost, targetUser) ||
+                    !TryGetFolder(store.Root, remotePath, out var remainder))
                     continue;
 
                 // Ambiguity guard: a second matching store → reject entirely.
@@ -184,12 +90,42 @@ namespace ControlTower.Core.Composition
             return true;
         }
 
+        private static bool MatchesEndpoint(RepoStore store, string host, string user)
+        {
+            if (store == null || !store.IsSsh || string.IsNullOrWhiteSpace(store.Id) ||
+                string.IsNullOrWhiteSpace(store.Host) || store.Host.Trim().Length < 2 ||
+                store.Host.Contains(':') || store.User?.Contains('@') == true)
+                return false;
+
+            return string.Equals(store.Host, host, StringComparison.OrdinalIgnoreCase) &&
+                (user == null || (!string.IsNullOrWhiteSpace(store.User) &&
+                                  string.Equals(store.User, user, StringComparison.Ordinal)));
+        }
+
+        private static bool TryGetFolder(string root, string path, out string folder)
+        {
+            folder = string.Empty;
+            if (string.IsNullOrWhiteSpace(root)) return false;
+            // Relative roots inherit the target's separator style; POSIX never translates backslashes.
+            var backslash = path.Contains('\\');
+            if (root.StartsWith('/') && backslash) return false;
+            var windows = IsWindowsStylePath(root) || backslash;
+            if (windows)
+            {
+                root = root.Replace('\\', '/');
+                path = path.Replace('\\', '/');
+            }
+
+            var prefix = root.TrimEnd('/') + "/";
+            if (!path.StartsWith(prefix, windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                return false;
+            folder = path.Substring(prefix.Length);
+            return folder.Length > 0 && folder != "." && folder != ".." && !folder.Contains('/');
+        }
+
         /// <summary>Windows-style path: second character is ':' after a drive letter.</summary>
         private static bool IsWindowsStylePath(string path) =>
             path.Length >= 2 && char.IsLetter(path[0]) && path[1] == ':';
 
-        /// <summary>POSIX-style path: starts with '/'.</summary>
-        private static bool IsPosixStylePath(string path) =>
-            path.Length > 0 && path[0] == '/';
     }
 }

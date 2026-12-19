@@ -39,8 +39,7 @@ namespace ControlTower.Core.Models
 
         /// <summary>
         /// Folder name (not a full path) for the relocated project under the
-        /// target store root. Must satisfy <c>SafeFolderRegex</c> in the
-        /// service.
+        /// target store root. Must satisfy <see cref="ProjectIdentity.IsValidFolderName"/>.
         /// </summary>
         public string TargetFolder { get; set; } = string.Empty;
 
