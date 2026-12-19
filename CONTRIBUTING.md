@@ -19,13 +19,7 @@ dotnet build DeveloperControlTower.sln -c Release --no-restore
 dotnet test DeveloperControlTower.sln -c Release --no-restore
 ```
 
-To prove the x64 and ARM64 release packages locally:
-
-```powershell
-.\Build-ReleasePackages.ps1
-```
-
-## NuGet updates
+### NuGet updates
 
 After changing dependencies, refresh the solution and both self-contained
 Windows release graphs, then verify the result:
@@ -48,6 +42,14 @@ licence attribution and tagged source link in `THIRD_PARTY_NOTICES.md`.
 The check compares the table and link versions with both Desktop release
 graphs and the runtime licence directory; it does not verify licence terms.
 Commit the reviewed changes together and rerun the locked checks.
+
+### Release packages
+
+To prove the x64 and ARM64 release packages locally:
+
+```powershell
+.\Build-ReleasePackages.ps1
+```
 
 ## Pull requests
 
