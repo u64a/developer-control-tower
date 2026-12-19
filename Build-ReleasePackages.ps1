@@ -358,6 +358,7 @@ $architectures = @(
 )
 
 Assert-ReleaseMetadata
+& (Join-Path $repoRoot 'Test-ThirdPartyNotices.ps1')
 Invoke-Checked -Command dotnet -Arguments @(
     'tool', 'restore')
 & $boundaryTestPath
