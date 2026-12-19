@@ -6,7 +6,6 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
 using ControlTower.Core.Composition;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
@@ -22,7 +21,7 @@ namespace ControlTower.Desktop.ViewModels
         private readonly IShellLauncher _shellLauncher;
         private readonly IUpdateService _updateService;
         private readonly UpdateOptions _updateOptions;
-        private readonly IList<ProjectOverview> _allProjects;
+        private readonly List<ProjectOverview> _allProjects;
         private ProjectOverview _selectedProject;
         private string _statusMessage;
         private bool _isBusy;
@@ -104,7 +103,7 @@ namespace ControlTower.Desktop.ViewModels
             _statusMessage = "Loading...";
             AppVersion = ResolveAppVersion();
 
-            RefreshCommand = new DelegateCommand(RefreshSelected);
+            RefreshCommand = new DelegateCommand(() => { _ = RefreshSelectedAsync(); });
             RefreshAllCommand = new DelegateCommand(() => { _ = SeedLocalStatesAsync(); });
             OpenCodeForCommand = new DelegateCommand<ProjectOverview>(p => Launch(p, LaunchTargetKind.Code), p => RowHasLocal(p) || RowHasSsh(p));
             OpenRemoteForCommand = new DelegateCommand<ProjectOverview>(p => Launch(p, LaunchTargetKind.RemoteCode), RowHasSsh);
@@ -263,6 +262,8 @@ namespace ControlTower.Desktop.ViewModels
                     return;
                 }
 
+                if (!string.Equals(_selectedProject?.Id, value?.Id, StringComparison.OrdinalIgnoreCase))
+                    _refreshGeneration++;
                 _selectedProject = value;
                 OnPropertyChanged();
                 OnPropertyChanged("CanOpenCode");
@@ -1232,6 +1233,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public void Load()
         {
+            _refreshGeneration++;
             ClearStaleArchiveSyncBlockSignal();
             _allProjects.Clear();
             var items = _service.LoadPortfolio();
@@ -1259,6 +1261,7 @@ namespace ControlTower.Desktop.ViewModels
         /// </summary>
         public async Task LoadAsync()
         {
+            _refreshGeneration++;
             ClearStaleArchiveSyncBlockSignal();
             IsBusy = true;
             StatusMessage = "Loading portfolio...";
@@ -2237,13 +2240,14 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        /// <summary>Cancels any in-flight background seed (called on app exit).</summary>
+        /// <summary>Stops seeding and discards pending refresh results on session change or exit.</summary>
         public void CancelBackgroundWork()
         {
+            _refreshGeneration++;
             _seedCts?.Cancel();
         }
 
-        private void RefreshSelected()
+        internal async Task RefreshSelectedAsync()
         {
             var projectRef = GetSelectedRef();
             if (projectRef == null)
@@ -2252,77 +2256,32 @@ namespace ControlTower.Desktop.ViewModels
                 return;
             }
 
-            // Soft cache: show whatever we already have for this project from
-            // the cheap initial scan immediately, then fetch fresh data on a
-            // background thread. The user clicks → sees the page with cached
-            // git/origin/branch instantly. The pane then quietly updates a
-            // moment later when the SSH/git scan completes.
-            var generation = Interlocked.Increment(ref _refreshGeneration);
-            var projectId = projectRef.Id;
-
-            StatusMessage = "Refreshing " + projectId + "...";
-
-            var dispatcher = Application.Current?.Dispatcher;
-            Task.Run(() =>
+            var generation = ++_refreshGeneration;
+            StatusMessage = "Refreshing " + projectRef.Id + "...";
+            try
             {
-                try
+                var refreshed = await Task.Run(() => _service.LoadProject(projectRef, true));
+                if (generation != _refreshGeneration) return;
+                if (!string.Equals(projectRef.Id, refreshed.Id, StringComparison.OrdinalIgnoreCase))
                 {
-                    var refreshed = _service.LoadProject(projectRef, true);
-
-                    void Apply()
-                    {
-                        // Drop stale results — user clicked another project after
-                        // we started, or hit Refresh again with a newer generation.
-                        if (generation != Volatile.Read(ref _refreshGeneration))
-                        {
-                            return;
-                        }
-
-                        var idx = -1;
-                        for (var i = 0; i < _allProjects.Count; i++)
-                        {
-                            if (string.Equals(_allProjects[i].Id, refreshed.Id, StringComparison.OrdinalIgnoreCase))
-                            {
-                                idx = i;
-                                break;
-                            }
-                        }
-                        if (idx >= 0)
-                        {
-                            _allProjects[idx] = refreshed;
-                        }
-                        // If not found, do NOT add — a refresh should always
-                        // find the tracked entry; adding would create a phantom.
-
-                        ApplyProjectView(refreshed.Id);
-
-                        StatusMessage = string.IsNullOrWhiteSpace(refreshed.StatusLine)
-                            ? "Ready"
-                            : refreshed.StatusLine;
-                    }
-
-                    if (dispatcher != null && !dispatcher.CheckAccess())
-                    {
-                        dispatcher.Invoke(Apply);
-                    }
-                    else
-                    {
-                        Apply();
-                    }
+                    StatusMessage = "Refresh failed: project identity changed. Reload the portfolio.";
+                    return;
                 }
-                catch (Exception ex)
-                {
-                    var msg = "Refresh failed: " + ex.Message;
-                    if (dispatcher != null && !dispatcher.CheckAccess())
-                    {
-                        dispatcher.Invoke(() => StatusMessage = msg);
-                    }
-                    else
-                    {
-                        StatusMessage = msg;
-                    }
-                }
-            });
+
+                var index = _allProjects.FindIndex(p => string.Equals(p.Id, refreshed.Id, StringComparison.OrdinalIgnoreCase));
+                if (index < 0) return;
+
+                ApplyArchiveStatus(refreshed);
+                _allProjects[index] = refreshed;
+                ApplyProjectView(refreshed.Id);
+                if (ReferenceEquals(SelectedProject, refreshed))
+                    StatusMessage = string.IsNullOrWhiteSpace(refreshed.StatusLine) ? "Ready" : refreshed.StatusLine;
+            }
+            catch (Exception ex)
+            {
+                if (generation == _refreshGeneration)
+                    StatusMessage = "Refresh failed: " + ex.Message;
+            }
         }
 
         private void OpenCode()

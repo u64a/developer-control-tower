@@ -19,6 +19,95 @@ namespace ControlTower.Desktop.Tests;
 
 public sealed class ArchiveSyncDesktopRuntimeTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ExplicitRefresh_ChangingSelectionDiscardsLateResultOrFailure(bool fail) =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = CreateControlTowerServiceForReload("first", Path.GetTempPath(), "", _ =>
+            {
+                started.SetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                if (fail) throw new IOException("offline");
+                return new RepoSnapshot { IsAvailable = true, Branch = "late" };
+            });
+            var vm = new MainViewModel(service);
+            vm.Load();
+            var first = vm.SelectedProject;
+            var second = CreateArchiveProject("second", "", "Pending");
+            second.StatusLine = "Second selected";
+            SeedProjects(vm, [first, second]);
+            vm.SelectedRow = vm.Projects[0];
+            var pending = vm.RefreshSelectedAsync();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            vm.SelectedRow = vm.Projects[1];
+            release.Set();
+            await pending;
+
+            Assert.Same(first, vm.Projects[0].Project);
+            Assert.Same(second, vm.SelectedProject);
+            Assert.Equal("Second selected", vm.StatusMessage);
+        });
+
+    [Fact]
+    public Task ExplicitRefresh_NewerResultWinsEvenWhenOlderScanFailsLast() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", Path.GetTempPath(), "", _ =>
+            {
+                if (!started.TrySetResult()) return new RepoSnapshot { IsAvailable = true, Branch = "fresh" };
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                throw new IOException("late failure");
+            }));
+            vm.Load();
+            var earlier = vm.RefreshSelectedAsync();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await vm.RefreshSelectedAsync();
+            var status = vm.StatusMessage;
+            release.Set();
+            await earlier;
+            Assert.Equal("fresh", vm.SelectedProject.Branch);
+            Assert.Equal(status, vm.StatusMessage);
+        });
+
+    [Fact]
+    public Task ExplicitRefresh_RetryKeepsArchiveStatusAndCheckedRowOnDispatcher() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var calls = 0;
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", Path.GetTempPath(), "", _ =>
+            {
+                Assert.False(dispatcher.CheckAccess());
+                if (++calls == 1) throw new IOException("offline");
+                return new RepoSnapshot { IsAvailable = true, Branch = "updated" };
+            }));
+            await vm.RefreshSelectedAsync();
+            Assert.Equal("No project selected", vm.StatusMessage);
+            vm.Load();
+            vm.SelectedRow.IsSelected = true;
+            var cached = vm.SelectedProject;
+            await vm.RefreshSelectedAsync();
+            Assert.Same(cached, vm.SelectedProject);
+            Assert.Contains("offline", vm.StatusMessage);
+
+            var updatedOnDispatcher = false;
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(vm.SelectedProject)) updatedOnDispatcher = dispatcher.CheckAccess();
+            };
+            await vm.RefreshSelectedAsync();
+            Assert.True(updatedOnDispatcher);
+            Assert.Equal("updated", vm.SelectedProject.Branch);
+            Assert.Equal("Pending", vm.SelectedProject.ArchiveStatus);
+            Assert.True(vm.SelectedRow.IsSelected);
+        });
+
     [Fact]
     public Task ArchiveBatch_UnreadableStateAndStaleProgressCannotHideLaterResults() =>
         StaDispatcher.RunAsync(async () =>
@@ -962,7 +1051,8 @@ public sealed class ArchiveSyncDesktopRuntimeTests
     private static ControlTowerService CreateControlTowerServiceForReload(
         string projectId,
         string localPath,
-        string remoteUrl)
+        string remoteUrl,
+        Func<string, RepoSnapshot>? scan = null)
     {
         var projectRoot = Path.Combine(localPath, projectId);
         var portfolio = new FakePortfolioProvider();
@@ -994,7 +1084,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             projectProvider,
             new FakeProductMapProvider(),
             new FakePlanningBoardProvider(),
-            new FakeRepoScanner(),
+            new FakeRepoScanner(scan),
             new FakeSnapshotStore(),
             new FakeLaunchService(),
             new FakeRegistrationService());
@@ -1097,9 +1187,9 @@ public sealed class ArchiveSyncDesktopRuntimeTests
         public PlanningBoardLoadResult ParseFromContent(string yamlContent, string sourceLabel) => new();
     }
 
-    private sealed class FakeRepoScanner : IRepoScanner
+    private sealed class FakeRepoScanner(Func<string, RepoSnapshot>? scan = null) : IRepoScanner
     {
-        public RepoSnapshot Scan(string repoPath) => new() { RepoPath = repoPath ?? string.Empty };
+        public RepoSnapshot Scan(string repoPath) => scan?.Invoke(repoPath) ?? new RepoSnapshot { RepoPath = repoPath ?? string.Empty };
     }
 
     private sealed class FakeSnapshotStore : ISnapshotStore
