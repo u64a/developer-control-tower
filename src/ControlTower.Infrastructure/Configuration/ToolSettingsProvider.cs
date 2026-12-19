@@ -13,7 +13,12 @@ namespace ControlTower.Infrastructure.Configuration
     {
         private static readonly IReadOnlyList<string> AllowedRoots = AllowedSettingsRoots.GetAllowedRoots();
 
-        public ToolSettings Load(string globalSettingsPath)
+        public ToolSettings Load(string globalSettingsPath) =>
+            Load(globalSettingsPath, Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                AppPathsResolver.AppFolderName, "settings.local.yml"));
+
+        public ToolSettings Load(string globalSettingsPath, string localOverride)
         {
             var settings = new ToolSettings();
 
@@ -24,10 +29,6 @@ namespace ControlTower.Infrastructure.Configuration
             }
 
             // Layer 2: machine-local override (AppData)
-            var localOverride = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "DeveloperControlTower",
-                "settings.local.yml");
             ApplySettingsFile(settings, localOverride);
 
             settings.VsCodeCommand = ResolveCommand(settings.VsCodeCommand, new[]

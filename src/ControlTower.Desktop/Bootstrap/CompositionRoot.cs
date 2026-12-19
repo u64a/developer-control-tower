@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security;
 using ControlTower.Core.Composition;
+using ControlTower.Core.Configuration;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
@@ -33,9 +34,17 @@ namespace ControlTower.Desktop.Bootstrap
     /// </summary>
     public sealed class CompositionRoot
     {
-        public CompositionRoot()
+        private readonly ISshConfigManager _sshConfig;
+        private readonly string _localSettingsPath;
+
+        public CompositionRoot() : this(AppPathsResolver.Resolve(), new SshConfigManager())
         {
-            var appPaths = AppPathsResolver.Resolve();
+        }
+
+        internal CompositionRoot(AppPaths appPaths, ISshConfigManager sshConfig)
+        {
+            _sshConfig = sshConfig;
+            _localSettingsPath = appPaths.LocalSettingsOverridePath;
             ConfigRoot = appPaths.ConfigRoot;
             SettingsPath = appPaths.GlobalSettingsPath;
             PortfolioPath = appPaths.PortfolioPath;
@@ -76,7 +85,7 @@ namespace ControlTower.Desktop.Bootstrap
         {
             try
             {
-                var settings = new ToolSettingsProvider().Load(SettingsPath);
+                var settings = new ToolSettingsProvider().Load(SettingsPath, _localSettingsPath);
                 var storeProvider = new StoreProvider(settings.Stores);
                 var result = new MetadataStoreMigration(PortfolioPath, storeProvider).Run();
                 if (result.DidWork)
@@ -129,7 +138,7 @@ namespace ControlTower.Desktop.Bootstrap
         /// </summary>
         public DesktopSession BuildSession(bool forceAllProjects = false)
         {
-            var settings = new ToolSettingsProvider().Load(SettingsPath);
+            var settings = new ToolSettingsProvider().Load(SettingsPath, _localSettingsPath);
             var storeProvider = new StoreProvider(settings.Stores);
             var currentStores = storeProvider.GetStores();
             var libraryPath = ResolveLibraryPath(settings.LibraryPath);
@@ -147,7 +156,7 @@ namespace ControlTower.Desktop.Bootstrap
                     profileState.Issues);
             }
 
-            new SshConfigManager().UpdateSshConfig(currentStores);
+            _sshConfig.UpdateSshConfig(currentStores);
 
             var registrationService = new ProjectRegistrationService(PortfolioPath, storeProvider);
             var creationService = new ProjectCreationService(
@@ -163,7 +172,7 @@ namespace ControlTower.Desktop.Bootstrap
                     projectProvider,
                     metadataLocator);
 
-            var snapshotStore = new LocalSnapshotStore();
+            var snapshotStore = new LocalSnapshotStore(Path.Combine(LocalStateRoot, "cache"));
             var controlTowerService = new ControlTowerService(
                 portfolioProvider,
                 projectProvider,

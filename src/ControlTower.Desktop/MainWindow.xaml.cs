@@ -83,7 +83,7 @@ namespace ControlTower.Desktop
             _launcher.Show();
         }
 
-        private void ApplySession(DesktopSession session)
+        internal void ApplySession(DesktopSession session)
         {
             try { _viewModel?.CancelBackgroundWork(); } catch { }
 
@@ -460,22 +460,38 @@ namespace ControlTower.Desktop
                 }
             }
 
-            if (saved || dialog.ProfileStateMutated)
+            await RefreshAfterSettingsAsync(saved, dialog.ProfileStateMutated, dialog.PortfolioMutated);
+        }
+
+        internal async Task RefreshAfterSettingsAsync(bool saved, bool profileChanged, bool portfolioChanged)
+        {
+            if (!saved && !profileChanged && !portfolioChanged) return;
+
+            if (saved || profileChanged)
             {
-                ApplySession(_root.BuildSession());
+                IsEnabled = false;
+                try
+                {
+                    var session = await Task.Run(() => _root.BuildSession());
+                    if (_ctsExit.IsCancellationRequested) return;
+                    ApplySession(session);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.StatusMessage = "Could not reload settings: " + ex.Message;
+                    return;
+                }
+                finally
+                {
+                    IsEnabled = true;
+                }
                 HookUpdateChip();
                 if (saved && _updateOptions.AutoCheckOnLaunch)
                     _ = _viewModel.RunBackgroundUpdateCheckAsync(_ctsExit.Token);
             }
 
-            // Refresh the main project list whenever Settings altered the
-            // portfolio — either via Save (store/library changes) or via the
-            // Restore / Scan sub-dialogs registering new projects.
-            if (saved || dialog.PortfolioMutated || dialog.ProfileStateMutated)
-            {
-                await _viewModel.LoadAsync();
-                SurfaceSettingsIssues();
-            }
+            await _viewModel.LoadAsync();
+            SurfaceSettingsIssues();
         }
 
         private async void AddProjectClick(object sender, RoutedEventArgs e)
@@ -757,17 +773,21 @@ namespace ControlTower.Desktop
         // Builds the per-row right-click menu fresh each open so the group
         // list reflects current folders; supports moving to an existing group,
         // creating a new one, or clearing to Ungrouped.
-        private void RowMenuOpened(object sender, RoutedEventArgs e)
+        internal void RowMenuOpened(object sender, RoutedEventArgs e)
         {
-            if (_viewModel == null || sender is not System.Windows.Controls.ContextMenu menu) return;
-
-            var row = (menu.PlacementTarget as System.Windows.FrameworkElement)?.DataContext as ViewModels.ProjectRow;
-            var project = row?.Project;
-            if (project == null) return;
-
+            if (sender is not ContextMenu menu) return;
             menu.Items.Clear();
-            AddLaunchEnvironmentMenus(menu, project);
+            if (_viewModel == null || menu.PlacementTarget is not FrameworkElement { DataContext: ProjectRow row } ||
+                row.Project == null) return;
 
+            var project = row.Project;
+            AddLaunchEnvironmentMenus(menu, project);
+            AddGroupMenu(menu, project);
+            if (ArchiveGroup.Matches(project.Group)) AddArchiveAction(menu);
+        }
+
+        private void AddGroupMenu(ContextMenu menu, ProjectOverview project)
+        {
             var moveToGroup = new System.Windows.Controls.MenuItem { Header = "Move to group" };
             menu.Items.Add(moveToGroup);
 
@@ -801,25 +821,25 @@ namespace ControlTower.Desktop
                 }
             };
             moveToGroup.Items.Add(newGroup);
+        }
 
-            if (ArchiveGroup.Matches(project.Group))
+        private void AddArchiveAction(ContextMenu menu)
+        {
+            menu.Items.Add(new Separator());
+            var syncArchives = new MenuItem { Header = "Sync all archives now" };
+            syncArchives.IsEnabled = _session?.ArchiveSyncService != null &&
+                !string.IsNullOrWhiteSpace(_session.ArchiveStorageRootPath);
+            if (!syncArchives.IsEnabled)
             {
-                menu.Items.Add(new System.Windows.Controls.Separator());
-                var syncArchives = new System.Windows.Controls.MenuItem { Header = "Sync all archives now" };
-                syncArchives.IsEnabled = _session?.ArchiveSyncService != null &&
-                    !string.IsNullOrWhiteSpace(_session.ArchiveStorageRootPath);
-                if (!syncArchives.IsEnabled)
-                {
-                    syncArchives.ToolTip =
-                        "Archive syncing is disabled until the archive storage setting is corrected.";
-                }
-                syncArchives.Click += async (_, _) =>
-                {
-                    await _viewModel.RunArchiveSyncAsync();
-                    ShowArchiveSyncBlockedDialogIfNeeded(_viewModel.LastArchiveSyncOutcome);
-                };
-                menu.Items.Add(syncArchives);
+                syncArchives.ToolTip =
+                    "Archive syncing is disabled until the archive storage setting is corrected.";
             }
+            syncArchives.Click += async (_, _) =>
+            {
+                await _viewModel.RunArchiveSyncAsync();
+                ShowArchiveSyncBlockedDialogIfNeeded(_viewModel.LastArchiveSyncOutcome);
+            };
+            menu.Items.Add(syncArchives);
         }
 
         /// <summary>

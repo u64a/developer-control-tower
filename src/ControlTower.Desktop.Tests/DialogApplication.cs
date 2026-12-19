@@ -22,13 +22,17 @@ public sealed class DialogApplication : IAsyncLifetime
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             try
             {
-                app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                foreach (var theme in new[] { "Spacing", "Typography", "Components" })
                 {
-                    Source = new Uri("/ControlTower.Desktop;component/Themes/Typography.xaml", UriKind.Relative)
-                });
+                    app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                    {
+                        Source = new Uri($"/ControlTower.Desktop;component/Themes/{theme}.xaml", UriKind.Relative)
+                    });
+                }
+                app.Resources["BoolToVisibility"] = new System.Windows.Controls.BooleanToVisibilityConverter();
                 foreach (var key in new[] { "BaseWindowStyle", "CardBorderStyle", "InsetCardBorderStyle",
                     "DestructiveButtonStyle", "PrimaryButtonStyle", "CaptionButtonStyle", "CloseCaptionButtonStyle",
-                    "RailButtonStyle" })
+                    "RailButtonStyle", "ButtonIconStyle" })
                     app.Resources[key] = new Style();
                 app.Resources["SecondaryTextBrush"] = Brushes.Gray;
                 app.Resources["WarningBrush"] = Brushes.Orange;

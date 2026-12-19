@@ -124,7 +124,8 @@ public sealed class ArchiveSyncDesktopRuntimeTests
                     Directory.CreateDirectory(Path.Combine(path, ".git"));
                     states.States[project.Id] = new ArchiveRepoState
                     {
-                        ProjectId = project.Id, ArchivePath = path,
+                        ProjectId = project.Id,
+                        ArchivePath = path,
                         UpstreamStatus = project.Id == "stale" ? ArchiveUpstreamStatus.Unavailable : ArchiveUpstreamStatus.Reachable,
                         ReleaseStatus = ArchiveReleaseStatus.NoCurrentRelease
                     };
