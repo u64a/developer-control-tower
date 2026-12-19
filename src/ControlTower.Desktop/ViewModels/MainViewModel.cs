@@ -38,6 +38,7 @@ namespace ControlTower.Desktop.ViewModels
         // still looking at that same project (otherwise a slow SSH refresh from
         // a previous click could clobber a newer selection).
         private int _refreshGeneration;
+        private readonly Dictionary<string, CancellationTokenSource> _projectScans = new(StringComparer.OrdinalIgnoreCase);
 
         // Latches true the first time the user invokes "Open Code RunAs Admin"
         // in this app session. Windows / VS Code will refuse a subsequent
@@ -1233,7 +1234,7 @@ namespace ControlTower.Desktop.ViewModels
 
         public void Load()
         {
-            _refreshGeneration++;
+            CancelBackgroundWork();
             ClearStaleArchiveSyncBlockSignal();
             _allProjects.Clear();
             var items = _service.LoadPortfolio();
@@ -1261,7 +1262,7 @@ namespace ControlTower.Desktop.ViewModels
         /// </summary>
         public async Task LoadAsync()
         {
-            _refreshGeneration++;
+            CancelBackgroundWork();
             ClearStaleArchiveSyncBlockSignal();
             IsBusy = true;
             StatusMessage = "Loading portfolio...";
@@ -1463,7 +1464,6 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        private CancellationTokenSource _seedCts;
         private RepoState? _stateFilter;
         private readonly GroupCollapseStore _groupCollapse = new GroupCollapseStore();
         private HashSet<string> _collapsedGroups;
@@ -1515,51 +1515,55 @@ namespace ControlTower.Desktop.ViewModels
         /// progressively and is cancelled on app exit. SSH/hosted repos stay
         /// strictly on-demand so startup never depends on network reach.
         /// </summary>
-        public async Task SeedLocalStatesAsync()
-        {
-            _seedCts?.Cancel();
-            var cts = new CancellationTokenSource();
-            _seedCts = cts;
-            var ct = cts.Token;
+        public Task SeedLocalStatesAsync() => RefreshLocalProjectsAsync(_allProjects.Where(RowHasLocal));
 
-            var targets = _allProjects
-                .Where(p => !string.IsNullOrWhiteSpace(p.LocalPath) &&
-                            !string.Equals(p.LocalPath, "Not available", StringComparison.OrdinalIgnoreCase))
-                .Select(ToProjectRef)
+        private CancellationToken BeginScan(string projectId)
+        {
+            if (_projectScans.Remove(projectId, out var previous))
+            {
+                previous.Cancel();
+                previous.Dispose();
+            }
+
+            var scan = new CancellationTokenSource();
+            _projectScans.Add(projectId, scan);
+            return scan.Token;
+        }
+
+        private async Task RefreshLocalProjectsAsync(IEnumerable<ProjectOverview> projects, bool reportSelection = false)
+        {
+            // Reserve the whole batch on the dispatcher. A later manual refresh also
+            // supersedes a queued scan, without cancelling work for other projects.
+            var targets = projects
+                .Select(p => (Project: ToProjectRef(p), Token: BeginScan(p.Id)))
                 .ToList();
 
-            foreach (var projectRef in targets)
+            var generation = _refreshGeneration;
+            foreach (var (projectRef, token) in targets)
             {
-                if (ct.IsCancellationRequested)
-                {
-                    return;
-                }
+                if (token.IsCancellationRequested) continue;
 
                 ProjectOverview refreshed;
                 try
                 {
-                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly), ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
+                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly, token), token);
                 }
                 catch
                 {
-                    // One repo failing to scan must not abort the whole seed.
+                    // A cancelled or failed project must not abort the rest of the batch.
                     continue;
                 }
 
-                if (ct.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                if (refreshed != null)
+                if (!token.IsCancellationRequested && refreshed != null)
                 {
                     ApplySeededProject(refreshed);
                 }
             }
+
+            if (targets.Count > 0 && targets.All(t => t.Token.IsCancellationRequested)) return;
+            if (reportSelection && generation == _refreshGeneration)
+                StatusMessage = "Refreshed " + targets.Count + " selected project" +
+                    (targets.Count == 1 ? string.Empty : "s") + " (local).";
 
             RememberScannedOrigins();
             _lastScanText = "last scan " + DateTime.Now.ToString("HH:mm");
@@ -2240,11 +2244,16 @@ namespace ControlTower.Desktop.ViewModels
             }
         }
 
-        /// <summary>Stops seeding and discards pending refresh results on session change or exit.</summary>
+        /// <summary>Discard pending scan results on portfolio reload, session change or exit.</summary>
         public void CancelBackgroundWork()
         {
             _refreshGeneration++;
-            _seedCts?.Cancel();
+            foreach (var scan in _projectScans.Values)
+            {
+                scan.Cancel();
+                scan.Dispose();
+            }
+            _projectScans.Clear();
         }
 
         internal async Task RefreshSelectedAsync()
@@ -2257,11 +2266,12 @@ namespace ControlTower.Desktop.ViewModels
             }
 
             var generation = ++_refreshGeneration;
+            var token = BeginScan(projectRef.Id);
             StatusMessage = "Refreshing " + projectRef.Id + "...";
             try
             {
-                var refreshed = await Task.Run(() => _service.LoadProject(projectRef, true));
-                if (generation != _refreshGeneration) return;
+                var refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.FullExplicit, token), token);
+                if (generation != _refreshGeneration || token.IsCancellationRequested) return;
                 if (!string.Equals(projectRef.Id, refreshed.Id, StringComparison.OrdinalIgnoreCase))
                 {
                     StatusMessage = "Refresh failed: project identity changed. Reload the portfolio.";
@@ -2279,7 +2289,7 @@ namespace ControlTower.Desktop.ViewModels
             }
             catch (Exception ex)
             {
-                if (generation == _refreshGeneration)
+                if (generation == _refreshGeneration && !token.IsCancellationRequested)
                     StatusMessage = "Refresh failed: " + ex.Message;
             }
         }
@@ -2583,16 +2593,14 @@ namespace ControlTower.Desktop.ViewModels
         /// </summary>
         public async Task RefreshSelectedManyAsync()
         {
-            var ids = _selectedIds.ToList();
-            if (ids.Count == 0)
+            if (_selectedIds.Count == 0)
             {
                 StatusMessage = "No projects selected.";
                 return;
             }
 
             var targets = _allProjects
-                .Where(p => ids.Contains(p.Id) && RowHasLocal(p))
-                .Select(ToProjectRef)
+                .Where(p => _selectedIds.Contains(p.Id) && RowHasLocal(p))
                 .ToList();
 
             if (targets.Count == 0)
@@ -2602,29 +2610,7 @@ namespace ControlTower.Desktop.ViewModels
             }
 
             StatusMessage = "Refreshing " + targets.Count + " selected (local)...";
-            foreach (var projectRef in targets)
-            {
-                ProjectOverview refreshed;
-                try
-                {
-                    refreshed = await Task.Run(() => _service.LoadProject(projectRef, ScanPolicy.LocalOnly));
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (refreshed != null)
-                {
-                    ApplySeededProject(refreshed);
-                }
-            }
-
-            StatusMessage = "Refreshed " + targets.Count + " selected project" +
-                (targets.Count == 1 ? string.Empty : "s") + " (local).";
-            RememberScannedOrigins();
-            _lastScanText = "last scan " + DateTime.Now.ToString("HH:mm");
-            OnPropertyChanged("PortfolioSummaryLine");
+            await RefreshLocalProjectsAsync(targets, reportSelection: true);
         }
 
         // Display order for the portfolio tally: most-attention first.

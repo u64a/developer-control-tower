@@ -14,6 +14,7 @@ using ControlTower.Core.Models;
 using ControlTower.Core.UseCases;
 using ControlTower.Desktop.ViewModels;
 using ControlTower.Infrastructure.Archive;
+using ControlTower.Infrastructure.Cache;
 
 namespace ControlTower.Desktop.Tests;
 
@@ -73,6 +74,93 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             await earlier;
             Assert.Equal("fresh", vm.SelectedProject.Branch);
             Assert.Equal(status, vm.StatusMessage);
+        });
+
+    [Theory]
+    [InlineData("manual", "manual")]
+    [InlineData("seed", "manual")]
+    [InlineData("selected", "manual")]
+    [InlineData("manual", "seed")]
+    [InlineData("manual", "selected")]
+    public Task OverlappingScans_NewerDirtyResultSurvivesLateCleanResultAndReload(string first, string second) =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory().FullName;
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                var service = CreateControlTowerServiceForReload("repo", root, "", _ =>
+                {
+                    if (!started.TrySetResult())
+                        return new RepoSnapshot { IsAvailable = true, IsDirty = true, Branch = "fresh" };
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    return new RepoSnapshot { IsAvailable = true, Branch = "old" };
+                }, new LocalSnapshotStore(Path.Combine(root, "cache")));
+                var vm = new MainViewModel(service);
+                vm.Load();
+                vm.SelectedRow.IsSelected = true;
+                Task Scan(string kind) => kind switch
+                {
+                    "seed" => vm.SeedLocalStatesAsync(),
+                    "selected" => vm.RefreshSelectedManyAsync(),
+                    "manual" => vm.RefreshSelectedAsync(),
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind))
+                };
+
+                var pending = Scan(first);
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Scan(second);
+                var status = vm.StatusMessage;
+                release.Set();
+                await pending;
+
+                Assert.Equal(status, vm.StatusMessage);
+                Assert.Equal("Dirty", vm.SelectedProject.WorkingTreeStatus);
+                Assert.Equal("fresh", Assert.Single(vm.Projects).Project.Branch);
+                vm.Load();
+                Assert.Equal("Dirty", vm.SelectedProject.WorkingTreeStatus);
+                Assert.Equal("fresh", vm.SelectedProject.Branch);
+            }
+            finally
+            {
+                release.Set();
+                TryDeleteDirectory(root);
+            }
+        });
+
+    [Fact]
+    public Task PortfolioReload_DiscardsPendingScanBeforeItCanPopulateTheCache() =>
+        StaDispatcher.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory().FullName;
+            using var release = new ManualResetEventSlim();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                var snapshots = new LocalSnapshotStore(Path.Combine(root, "cache"));
+                var vm = new MainViewModel(CreateControlTowerServiceForReload("repo", root, "", _ =>
+                {
+                    started.SetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    return new RepoSnapshot { IsAvailable = true, Branch = "stale" };
+                }, snapshots));
+                vm.Load();
+                var pending = vm.SeedLocalStatesAsync();
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await vm.LoadAsync();
+                var reloaded = vm.SelectedProject;
+                release.Set();
+                await pending;
+
+                Assert.Same(reloaded, vm.SelectedProject);
+                Assert.Null(snapshots.Load("repo"));
+            }
+            finally
+            {
+                release.Set();
+                TryDeleteDirectory(root);
+            }
         });
 
     [Fact]
@@ -1053,7 +1141,8 @@ public sealed class ArchiveSyncDesktopRuntimeTests
         string projectId,
         string localPath,
         string remoteUrl,
-        Func<string, RepoSnapshot>? scan = null)
+        Func<string, RepoSnapshot>? scan = null,
+        ISnapshotStore? snapshots = null)
     {
         var projectRoot = Path.Combine(localPath, projectId);
         var portfolio = new FakePortfolioProvider();
@@ -1086,7 +1175,7 @@ public sealed class ArchiveSyncDesktopRuntimeTests
             new FakeProductMapProvider(),
             new FakePlanningBoardProvider(),
             new FakeRepoScanner(scan),
-            new FakeSnapshotStore(),
+            snapshots ?? new FakeSnapshotStore(),
             new FakeLaunchService(),
             new FakeRegistrationService());
     }

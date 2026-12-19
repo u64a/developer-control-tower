@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using ControlTower.Core.Composition;
 using ControlTower.Core.Contracts;
 using ControlTower.Core.Models;
@@ -16,6 +17,7 @@ namespace ControlTower.Core.UseCases
         private readonly IPlanningBoardProvider _planningBoardProvider;
         private readonly IRepoScanner _repoScanner;
         private readonly ISnapshotStore _snapshotStore;
+        private readonly object _snapshotWriteLock = new();
         private readonly ILaunchService _launchService;
         private readonly IProjectRegistrationService _projectRegistrationService;
         private readonly IRoadmapResolver _roadmapResolver;
@@ -108,6 +110,9 @@ namespace ControlTower.Core.UseCases
         }
 
         public ProjectOverview LoadProject(ProjectRef projectRef, ScanPolicy policy)
+            => LoadProject(projectRef, policy, CancellationToken.None);
+
+        public ProjectOverview LoadProject(ProjectRef projectRef, ScanPolicy policy, CancellationToken cancellationToken)
         {
             var issues = new List<ValidationIssue>();
             var metadataRoot = ResolveMetadataRoot(projectRef);
@@ -143,7 +148,7 @@ namespace ControlTower.Core.UseCases
             }
             AddIssues(issues, planningBoardResult.Issues);
 
-            RepoSnapshot snapshot = ResolveSnapshot(project, projectRef, policy);
+            RepoSnapshot snapshot = ResolveSnapshot(project, projectRef, policy, cancellationToken);
 
             var overview = ProjectContextComposer.Compose(project, productResult.Summary, planningBoardResult.Summary, snapshot, issues);
 
@@ -184,47 +189,31 @@ namespace ControlTower.Core.UseCases
             return overview;
         }
 
-        private RepoSnapshot ResolveSnapshot(ProjectDefinition project, ProjectRef projectRef, ScanPolicy policy)
+        private RepoSnapshot ResolveSnapshot(ProjectDefinition project, ProjectRef projectRef, ScanPolicy policy,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (policy == ScanPolicy.CacheOnly)
             {
                 return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
             }
 
+            var repoPath = projectRef.Path;
+            var local = project.Locations?.LocalPath;
             if (policy == ScanPolicy.LocalOnly)
             {
-                // Never probe SSH on the automatic seed: scan a local clone only
-                // when it actually exists, else fall back to cached state.
-                var local = project.Locations == null ? null : project.Locations.LocalPath;
-                if (!string.IsNullOrWhiteSpace(local) && Directory.Exists(local))
-                {
-                    var localSnap = _repoScanner.Scan(local);
-                    if (localSnap != null)
-                    {
-                        localSnap.ScannedAtUtc = DateTime.UtcNow;
-                        if (!string.IsNullOrWhiteSpace(project.Id))
-                        {
-                            _snapshotStore.Save(project.Id, localSnap);
-                        }
-                    }
-                    return localSnap;
-                }
-
-                return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
+                // Automatic scans must never fall back to an SSH probe.
+                if (string.IsNullOrWhiteSpace(local) || !Directory.Exists(local))
+                    return string.IsNullOrWhiteSpace(project.Id) ? null : _snapshotStore.Load(project.Id);
+                repoPath = local;
             }
-
-            // FullExplicit — user-invoked; may probe SSH-hosted repositories.
-            var repoPath = projectRef.Path;
-            if (project.Locations != null &&
-                !string.IsNullOrWhiteSpace(project.Locations.SshTarget))
+            else if (!string.IsNullOrWhiteSpace(project.Locations?.SshTarget))
             {
                 repoPath = project.Locations.SshTarget;
             }
-            else if (project.Locations != null &&
-                     !string.IsNullOrWhiteSpace(project.Locations.LocalPath) &&
-                     Directory.Exists(project.Locations.LocalPath))
+            else if (!string.IsNullOrWhiteSpace(local) && Directory.Exists(local))
             {
-                repoPath = project.Locations.LocalPath;
+                repoPath = local;
             }
 
             var snapshot = _repoScanner.Scan(repoPath);
@@ -233,7 +222,12 @@ namespace ControlTower.Core.UseCases
                 snapshot.ScannedAtUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(project.Id))
                 {
-                    _snapshotStore.Save(project.Id, snapshot);
+                    // Never let a delayed writer pass the check, pause, then overwrite a newer save.
+                    lock (_snapshotWriteLock)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        _snapshotStore.Save(project.Id, snapshot);
+                    }
                 }
             }
             return snapshot;
